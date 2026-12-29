@@ -167,14 +167,14 @@ const OPTIONAL_DEFAULT_URLS = new Set(
 );
 
 // Installed custom skills whose source repo GitHub same-name search
-// cannot determine, but whose provenance the installing user's own
-// memory / install records / the skill's own files do record.
-// ensureMemorySources fills these into source_url only where it is
-// still empty, labeled source_origin "memory"; a link the user
-// already filled is never overwritten, and skills with no evidence
-// stay blank rather than guessed. Published package ships EMPTY:
-// filled only from the installing user's own records, never with
-// another user's provenance map.
+// cannot determine (collection subdirectories, renamed repos), but
+// whose provenance the user's memory / install records / the skill's
+// own files do record — gathered 2026-12-29 at the user's request
+// （面板盘点：GitHub 查不到就从记忆查来源）. ensureMemorySources fills
+// these into source_url only where it is still empty, labeled
+// source_origin "memory"; a link the user already filled is never
+// overwritten, and the remaining installed skills had no evidence,
+// so they stay blank rather than guessed.
 const MEMORY_SOURCES: Record<string, string> = {};
 
 const installedSkillInput = z.object({
@@ -349,7 +349,6 @@ type CatalogDraft = {
   safety: string;
   safetyUrl: string;
   searchExtra?: string;
-  skipBacklogTranslate?: boolean;
 };
 
 // Sync progress for large sources: written to panel_meta as the
@@ -1229,7 +1228,6 @@ async function fetchHubCatalog(
       searchExtra: [item.w ?? "", ...(item.t ?? []), ...(item.p ?? [])]
         .join(" ")
         .slice(0, 600),
-      skipBacklogTranslate: true,
     });
   }
   return out;
@@ -1479,7 +1477,7 @@ async function storeCatalog(
           (old.starsCheckedAt !== null &&
             old.starsCheckedAt.getTime() > freshCheckedAfter));
       const descriptionZh = zhByText.get(e.description) ?? "";
-      const { searchExtra: _searchExtra, skipBacklogTranslate: _skip, ...row } = e;
+      const { searchExtra: _searchExtra, ...row } = e;
       return {
         sourceId,
         ...row,
@@ -1493,7 +1491,7 @@ async function storeCatalog(
         descriptionZh,
         // The live SKILL.md check outcome survives a resync like
         // looked-up stars do; otherwise the daily refresh would flip
-        // a confirmed 适合 back to unconfirmed 谨慎.
+        // a confirmed 适合 back to unchecked 待确认.
         skillMdPath: old?.skillMdPath ?? "",
         skillMdCheckedAt: old?.skillMdCheckedAt ?? null,
         // Precomputed query index (fit / category label / search
@@ -1519,6 +1517,15 @@ async function storeCatalog(
   ];
 }
 
+// Repos confirmed gone (GitHub 404) that the user asked to remove
+// on 2026-12-30. Filtered at store time so no source's resync —
+// local list or a GitHub list that still names them — brings the
+// dead cards back. Existing rows are deleted by migration 0013.
+const DEAD_REPOS = new Set([
+  "lwssfxhj/telegram-resource-search",
+  "jonnyhlkw/unslop",
+]);
+
 // Store one fetched catalog and make it shelf-ready: chunked insert,
 // installed claims, cross-source dedup representative, source row.
 // Shared by single-source sync and the background bootstrap (which
@@ -1536,7 +1543,10 @@ async function storeFetchedCatalog(
   onProgress?: ProgressFn,
 ): Promise<number> {
   const db = ctx.db<typeof schema>();
-  const { kind, entries, sourceStars } = fetched;
+  const { kind, sourceStars } = fetched;
+  const entries = fetched.entries.filter(
+    (e) => !DEAD_REPOS.has(e.fullName.toLowerCase()),
+  );
   // A fetch that suddenly returns a fraction of the known catalog
   // is a parse/rate-limit failure, not the source shrinking —
   // keep the old entries instead of wiping the source to a stub.
@@ -2104,8 +2114,9 @@ function parseEntryUrl(url: string): { owner: string; repo: string; subdir: bool
 }
 
 // ---------- Live SKILL.md check for standalone repos ----------
-// The fit screen caps a standalone repo at 谨慎 because nothing has
-// confirmed it is skill-shaped. Opening its detail checks the repo
+// The fit screen marks an unchecked standalone repo 待确认 (when
+// the verdict depends on it) because nothing has confirmed it is
+// skill-shaped. Opening its detail checks the repo
 // itself: HEAD requests against raw.githubusercontent.com at HEAD
 // (the default branch, resolved server-side) for the root and the
 // common skill locations. Raw HEADs don't consume the GitHub API
@@ -2650,8 +2661,12 @@ async function spawnInventory(ctx: Ctx): Promise<boolean> {
 // ---------- Chinese description translation ----------
 // The structured sources publish English descriptions. Translate them
 // once, store the Chinese next to the original, and display Chinese
-// first (the original stays visible in the detail view). Visible rows
-// translate on demand; a bounded backlog drain works through the rest.
+// first (the original stays visible in the detail view). Translation
+// is page-scoped only (user, 2026-12-30: 只翻译当前页，翻页再译下一页):
+// translateVisible translates the rows on screen when a page comes
+// into view; there is no background drain of the whole catalog, and
+// the daily refresh does not translate either. A page translated once
+// stays Chinese (stored, carried over resyncs by original text).
 
 const translationSchema = z.object({
   items: z.array(
@@ -2744,116 +2759,6 @@ async function applyTranslations(ctx: Ctx, translated: Map<string, string>) {
   }
 }
 
-type TranslationState = {
-  total: number;
-  done: number;
-  pendingTexts: string[];
-};
-
-async function translationState(ctx: Ctx): Promise<TranslationState> {
-  const db = ctx.db<typeof schema>();
-  // Indexed counts over desc_needs_zh instead of scanning every
-  // description; pending texts are capped at one drain round (400
-  // distinct), the next round re-queries.
-  const [countRows, pendingRows, installedRows] = await Promise.all([
-    db.all(
-      sql`SELECT
-            coalesce(SUM(desc_needs_zh), 0) AS total,
-            coalesce(SUM(CASE WHEN desc_needs_zh = 1 AND description_zh <> '' THEN 1 ELSE 0 END), 0) AS done
-          FROM catalog_entries WHERE is_primary = 1`,
-    ) as Promise<{ total: number; done: number }[]>,
-    // Highest-starred first: the backlog eats the head of the
-    // catalog users actually browse before the long tail.
-    db.all(
-      sql`SELECT description FROM catalog_entries
-          WHERE is_primary = 1 AND desc_needs_zh = 1 AND description_zh = ''
-          GROUP BY description ORDER BY MAX(stars_num) DESC LIMIT 400`,
-    ) as Promise<{ description: string }[]>,
-    db
-      .select({ intro: schema.installedSkills.intro, introZh: schema.installedSkills.introZh })
-      .from(schema.installedSkills),
-  ]);
-  let total = countRows[0]?.total ?? 0;
-  const done = countRows[0]?.done ?? 0;
-  const pending = new Set(pendingRows.map((r) => r.description));
-  for (const row of installedRows) {
-    const source = needsZh(row.introZh) ? row.introZh : row.introZh ? "" : row.intro;
-    if (!source || !needsZh(source)) continue;
-    total += 1;
-    pending.add(source);
-  }
-  return { total, done, pendingTexts: [...pending] };
-}
-
-// Counts-only variant for getPanel: the shell only displays
-// total/done/pending, so opening the panel must not pay for the
-// pending-texts GROUP BY over the whole catalog.
-async function translationCounts(
-  ctx: Ctx,
-): Promise<{ total: number; done: number }> {
-  const db = ctx.db<typeof schema>();
-  const [countRows, installedRows] = await Promise.all([
-    db.all(
-      sql`SELECT
-            coalesce(SUM(desc_needs_zh), 0) AS total,
-            coalesce(SUM(CASE WHEN desc_needs_zh = 1 AND description_zh <> '' THEN 1 ELSE 0 END), 0) AS done
-          FROM catalog_entries WHERE is_primary = 1`,
-    ) as Promise<{ total: number; done: number }[]>,
-    db
-      .select({ intro: schema.installedSkills.intro, introZh: schema.installedSkills.introZh })
-      .from(schema.installedSkills),
-  ]);
-  let total = countRows[0]?.total ?? 0;
-  for (const row of installedRows) {
-    const source = needsZh(row.introZh) ? row.introZh : row.introZh ? "" : row.intro;
-    if (source && needsZh(source)) total += 1;
-  }
-  return { total, done: countRows[0]?.done ?? 0 };
-}
-
-async function drainTranslationBacklog(
-  ctx: Ctx,
-  rounds: number,
-): Promise<{
-  translated: number;
-  pending: number;
-  busy: boolean;
-  translations: { original: string; zh: string }[];
-}> {
-  const meta = await getMeta(ctx);
-  const startedAt = Number(meta["translation_started_at"] ?? 0);
-  if (meta["translation_status"] === "running" && Date.now() - startedAt < 12 * 60_000) {
-    const state = await translationState(ctx);
-    return { translated: 0, pending: state.total - state.done, busy: true, translations: [] };
-  }
-  await setMeta(ctx, "translation_status", "running");
-  await setMeta(ctx, "translation_started_at", String(Date.now()));
-  const all = new Map<string, string>();
-  try {
-    for (let round = 0; round < rounds; round++) {
-      const state = await translationState(ctx);
-      const batch = state.pendingTexts.slice(0, 400);
-      if (!batch.length) break;
-      const result = await translateTexts(ctx, batch);
-      if (!result.size) break;
-      await applyTranslations(ctx, result);
-      for (const [k, v] of result) all.set(k, v);
-    }
-  } finally {
-    await setMeta(ctx, "translation_status", "idle");
-  }
-  const state = await translationState(ctx);
-  // No invalidateQueries: the caller patches its cached panel with the
-  // returned translations instead of refetching the whole catalog.
-  // (refreshAll invalidates once after its own drain.)
-  return {
-    translated: all.size,
-    pending: state.total - state.done,
-    busy: false,
-    translations: [...all].map(([original, zh]) => ({ original, zh })),
-  };
-}
-
 // ---------- Actions ----------
 
 async function dbStaleCatalogStars(ctx: Ctx) {
@@ -2937,6 +2842,7 @@ const catalogSchema = z.object({
 
 const fitCountsSchema = z.object({
   fit: z.number(),
+  pending: z.number(),
   caution: z.number(),
   unfit: z.number(),
 });
@@ -2981,12 +2887,6 @@ const panelResponse = z.object({
     extras: z.object({
       cronJobs: z.array(z.string()),
       globalRuleFiles: z.array(z.string()),
-    }),
-    translation: z.object({
-      total: z.number(),
-      done: z.number(),
-      pending: z.number(),
-      status: z.string(),
     }),
     // Live catalog-sync progress (large sources import chunk by
     // chunk); null when no sync is running.
@@ -3053,7 +2953,7 @@ const itemSchema = z.object({
     })
     .nullable(),
   sourceStars: z.number(),
-  fit: z.enum(["fit", "caution", "unfit"]),
+  fit: z.enum(["fit", "pending", "caution", "unfit"]),
   fitReasons: z.array(z.string()),
   alsoIn: z.array(z.string()),
 });
@@ -3075,15 +2975,13 @@ export const Actions = {
       const bootstrapProgress = await readBootstrapProgress(ctx, meta);
       const importing = !!syncProgress || !!bootstrapProgress;
       const db = ctx.db<typeof schema>();
-      const [sourceRows, installedRows, aggregates, translation] =
-        await Promise.all([
-          db.select().from(schema.sources).orderBy(asc(schema.sources.id)),
-          db
-            .select({ folder: schema.installedSkills.folder })
-            .from(schema.installedSkills),
-          getAggregates(ctx, { serveStale: importing, meta }),
-          translationCounts(ctx),
-        ]);
+      const [sourceRows, installedRows, aggregates] = await Promise.all([
+        db.select().from(schema.sources).orderBy(asc(schema.sources.id)),
+        db
+          .select({ folder: schema.installedSkills.folder })
+          .from(schema.installedSkills),
+        getAggregates(ctx, { serveStale: importing, meta }),
+      ]);
       let overlap: { topic: string; skills: string[] }[] = [];
       try {
         const parsed = JSON.parse(meta["overlap"] ?? "[]") as unknown;
@@ -3193,12 +3091,6 @@ export const Actions = {
           inventoryStatus: meta["inventory_status"] ?? "idle",
           overlap,
           extras,
-          translation: {
-            total: translation.total,
-            done: translation.done,
-            pending: translation.total - translation.done,
-            status: meta["translation_status"] ?? "idle",
-          },
           syncProgress,
           bootstrap: bootstrapProgress
             ? {
@@ -3228,7 +3120,7 @@ export const Actions = {
       q: z.string().max(200).default(""),
       category: z.string().max(100).default(""),
       source: z.string().max(50).default(""),
-      fit: z.enum(["", "fit", "caution", "unfit"]).default(""),
+      fit: z.enum(["", "fit", "pending", "caution", "unfit"]).default(""),
       sort: z.enum(["stars", "name"]).default("stars"),
       offset: z.number().int().min(0).max(1_000_000).default(0),
       limit: z.number().int().min(1).max(1200).default(60),
@@ -3250,7 +3142,7 @@ export const Actions = {
       q: z.string().max(200).default(""),
       category: z.string().max(100).default(""),
       source: z.string().max(50).default(""),
-      fit: z.enum(["", "fit", "caution", "unfit"]).default(""),
+      fit: z.enum(["", "fit", "pending", "caution", "unfit"]).default(""),
     }),
     response: z.object({
       categories: z.array(
@@ -3292,7 +3184,7 @@ export const Actions = {
   }),
 
   ensureServerIndex: defineAction({
-    description: "One-time backfill of the server query index (fit, category label, search text, installed claims) for catalog rows stored before server-side pagination, then refreshes the pre-aggregated counts.",
+    description: "One-time backfills for stored catalog rows: the server query index (fit, category label, search text, installed claims) from before server-side pagination, and the 待确认 refit for unchecked standalone repos that used to screen 谨慎; then refreshes the pre-aggregated counts.",
     request: z.object({}),
     response: z.object({ backfilled: z.number() }),
     async handler(ctx) {
@@ -4006,7 +3898,7 @@ export const Actions = {
   }),
 
   checkSkillMd: defineAction({
-    description: "Live-checks a standalone-repo catalog entry's GitHub repo for a SKILL.md (root and common skill locations) when its detail is opened, stores the outcome, and refits its Muse 适配 level — confirmed skill form can lift 谨慎 to 适合 unless another blocker applies.",
+    description: "Live-checks a standalone-repo catalog entry's GitHub repo for a SKILL.md (root and common skill locations) when its detail is opened, stores the outcome, and refits its Muse 适配 level — an unchecked repo screens 待确认 until this runs, then confirmed skill form can lift it to 适合 unless another blocker applies.",
     request: z.object({
       catalogId: z.number().int().positive(),
     }),
@@ -4017,7 +3909,7 @@ export const Actions = {
       key: z.string(),
       skillMdPath: z.string(),
       skillMdCheckedAt: z.string().nullable(),
-      fit: z.enum(["fit", "caution", "unfit"]),
+      fit: z.enum(["fit", "pending", "caution", "unfit"]),
       fitReasons: z.array(z.string()),
     }),
     async handler(ctx, args) {
@@ -4032,8 +3924,10 @@ export const Actions = {
         .from(schema.catalogEntries)
         .where(eq(schema.catalogEntries.id, args.catalogId));
       if (!entry) throw new Error("这条目录记录不存在了，刷新页面再看。");
-      const currentFit = (): "fit" | "caution" | "unfit" =>
-        entry.fitLevel === "fit" || entry.fitLevel === "unfit"
+      const currentFit = (): "fit" | "pending" | "caution" | "unfit" =>
+        entry.fitLevel === "fit" ||
+        entry.fitLevel === "pending" ||
+        entry.fitLevel === "unfit"
           ? entry.fitLevel
           : "caution";
       const currentReasons = (): string[] => {
@@ -4222,57 +4116,6 @@ export const Actions = {
     },
   }),
 
-  translateBacklog: defineAction({
-    description: "Translates the backlog of English skill descriptions into Chinese in bounded rounds, storing each translation next to its original.",
-    request: z.object({
-      rounds: z.number().int().min(1).max(40).default(5),
-    }),
-    response: z.object({
-      ok: z.boolean(),
-      translated: z.number(),
-      pending: z.number(),
-      busy: z.boolean(),
-      sample: z.array(z.object({ original: z.string(), zh: z.string() })),
-      translations: z.array(z.object({ original: z.string(), zh: z.string() })),
-    }),
-    async handler(ctx, args) {
-      // The post-submit system invocation has no viewer, so a plain
-      // owner guard would block the one bulk drain it exists for.
-      // Instead: a non-owner caller may trigger that bulk drain exactly
-      // once (meta flag, capped at 10 rounds — the same work the
-      // post-submit run would do); every later drain, including the
-      // panel's 20-second续译 timer, requires the owner and declines
-      // quietly for guests. A meta lock keeps drains from doubling up.
-      const isOwner = ctx.viewer?.isOwner === true;
-      let rounds = args.rounds;
-      if (!isOwner) {
-        const meta = await getMeta(ctx);
-        if (meta["bulk_translation_started"] === "1") {
-          const state = await translationState(ctx);
-          return {
-            ok: false,
-            translated: 0,
-            pending: state.total - state.done,
-            busy: false,
-            sample: [],
-            translations: [],
-          };
-        }
-        await setMeta(ctx, "bulk_translation_started", "1");
-        rounds = Math.min(rounds, 10);
-      }
-      const result = await drainTranslationBacklog(ctx, rounds);
-      return {
-        ok: true,
-        translated: result.translated,
-        pending: result.pending,
-        busy: result.busy,
-        sample: result.translations.slice(0, 5),
-        translations: result.translations,
-      };
-    },
-  }),
-
   refreshAll: defineAction({
     description: "Daily refresh: re-syncs every imported source catalog (default sources never manually synced stay listed-only and are skipped) and starts an installed-skills rescan via the user's agent.",
     request: z.object({}),
@@ -4332,9 +4175,8 @@ export const Actions = {
         }
       }
       const ok = await spawnInventory(ctx);
-      // Newly synced entries may carry fresh English descriptions;
-      // translate a couple of rounds now, the rest drains on view.
-      await drainTranslationBacklog(ctx, 2);
+      // No translation here: English intros translate page by page
+      // when the user actually views them (translateVisible).
       // If the one-time memory-source fill never landed (e.g. the
       // post-submit run was skipped), the daily refresh does it;
       // after that the meta flag keeps it from re-filling links the

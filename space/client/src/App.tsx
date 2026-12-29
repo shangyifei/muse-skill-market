@@ -23,10 +23,11 @@ type Installed = NonNullable<ItemDTO["installed"]>;
 type Catalog = NonNullable<ItemDTO["catalog"]>;
 type Mark = NonNullable<ItemDTO["mark"]>;
 
-// Muse 适配初筛标记: fit 适合 / caution 谨慎 / unfit 不适合.
-// Computed server-side at store time (see catalog-index.ts) and
-// shipped with each page row; reasons show in the card detail.
-type FitLevel = "fit" | "caution" | "unfit";
+// Muse 适配初筛标记: fit 适合 / pending 待确认（独立仓库还没查
+// SKILL.md，查完才判）/ caution 谨慎 / unfit 不适合. Computed
+// server-side at store time (see catalog-index.ts) and shipped with
+// each page row; reasons show in the card detail.
+type FitLevel = "fit" | "pending" | "caution" | "unfit";
 
 type Item = ItemDTO & { nameLower: string };
 
@@ -104,6 +105,7 @@ function isSameSourceSubdir(
 
 const FIT_LABEL: Record<FitLevel, string> = {
   fit: "适合",
+  pending: "待确认",
   caution: "谨慎",
   unfit: "不适合",
 };
@@ -410,9 +412,11 @@ const SkillCard = memo(function SkillCard({
           className={`inline-flex h-6 min-h-0 items-center rounded-full px-2 font-medium leading-none ${
             item.fit === "fit"
               ? "bg-[var(--green-bg)] text-[var(--green)]"
-              : item.fit === "caution"
-                ? "bg-[var(--amber-bg)] text-[var(--amber)]"
-                : "bg-[var(--red-bg)] text-[var(--red)]"
+              : item.fit === "pending"
+                ? "bg-[var(--surface-alt)] text-[var(--dim)]"
+                : item.fit === "caution"
+                  ? "bg-[var(--amber-bg)] text-[var(--amber)]"
+                  : "bg-[var(--red-bg)] text-[var(--red)]"
           }`}
         >
           Muse适配：{FIT_LABEL[item.fit]}
@@ -459,9 +463,11 @@ const SkillCard = memo(function SkillCard({
               依据：{item.fitReasons.join("；")}。
               {item.installed
                 ? ""
-                : cat?.skillMdCheckedAt
-                  ? "SKILL.md 已现查仓库确认；其余按简介、分类和安全评级初筛，不是逐个实测；装之前 Muse 会先审计依赖和许可再确认。"
-                  : "这是按简介、分类和安全评级做的初筛，不是逐个实测；装之前 Muse 会先审计依赖和许可再确认。"}
+                : item.fit === "pending"
+                  ? "还没查完这个仓库有没有 SKILL.md，所以先标待确认，不提前判谨慎；查完再改适合或谨慎。装之前 Muse 会先审计依赖和许可再确认。"
+                  : cat?.skillMdCheckedAt
+                    ? "SKILL.md 已现查仓库确认；其余按简介、分类和安全评级初筛，不是逐个实测；装之前 Muse 会先审计依赖和许可再确认。"
+                    : "这是按简介、分类和安全评级做的初筛，不是逐个实测；装之前 Muse 会先审计依赖和许可再确认。"}
             </p>
             {skillMdChecking && (
               <p className="mt-1">正在查仓库有没有 SKILL.md…</p>
@@ -940,8 +946,8 @@ export function App() {
     [patchItems],
   );
   const patchTranslations = useCallback(
-    (translations: { original: string; zh: string }[], pendingOverride?: number) => {
-      if (!translations.length && pendingOverride === undefined) return;
+    (translations: { original: string; zh: string }[]) => {
+      if (!translations.length) return;
       const map = new Map(translations.map((t) => [t.original, t.zh]));
       if (map.size) {
         patchItems((d) => ({
@@ -977,27 +983,8 @@ export function App() {
           }),
         }));
       }
-      patchPanel((p) => {
-        const t = p.meta.translation;
-        const pending =
-          pendingOverride !== undefined
-            ? pendingOverride
-            : Math.max(0, t.pending - translations.length);
-        return {
-          ...p,
-          meta: {
-            ...p.meta,
-            translation: {
-              ...t,
-              done: Math.max(0, t.total - pending),
-              pending,
-              status: pending > 0 ? t.status : "idle",
-            },
-          },
-        };
-      });
     },
-    [patchItems, patchPanel],
+    [patchItems],
   );
   const patchStars = useCallback(
     (
@@ -1220,22 +1207,26 @@ export function App() {
     onSettled: invalidate,
   });
 
-  // English intros translate to Chinese: the rows on screen first,
-  // then the backlog drains a round at a time while the panel is open.
+  // English intros translate to Chinese for the current page only:
+  // opening the panel / switching tab or filter / 显示更多 (next
+  // page) translates the rows that just came on screen, and nothing
+  // else — no background drain of the whole catalog. Translations
+  // are stored server-side, so a page translated once stays Chinese.
+  const attemptedRef = useRef<Set<string>>(new Set());
   const translateVisible = useMutation({
     mutationFn: (args: { catalogIds: number[]; installedFolders: string[] }) =>
       api.translateVisible(args),
     onSuccess: (r) => patchTranslations(r.translations),
-    onError: () => {},
+    // A failed page translation un-marks its rows so the next page
+    // change (or filter/tab switch back) retries them instead of
+    // leaving them English for the whole session.
+    onError: (_error, args) => {
+      for (const id of args.catalogIds) attemptedRef.current.delete(`c${id}`);
+      for (const folder of args.installedFolders) {
+        attemptedRef.current.delete(`i${folder}`);
+      }
+    },
   });
-  const translateBacklog = useMutation({
-    mutationFn: () => api.translateBacklog({ rounds: 1 }),
-    onSuccess: (r) => patchTranslations(r.translations, r.pending),
-    onError: () => {},
-  });
-  const attemptedRef = useRef<Set<string>>(new Set());
-  const pendingRef = useRef(0);
-  const backlogBusyRef = useRef(false);
 
   // Star counts for the rows on screen: sources that carry none get
   // looked up on GitHub when viewed （独立仓库查它自己的，子目录里的
@@ -1266,8 +1257,8 @@ export function App() {
     },
   });
 
-  // Standalone-repo entries screen at most 谨慎 until someone
-  // confirms the repo actually carries a SKILL.md. Opening the
+  // Standalone-repo entries screen 待确认 until someone confirms
+  // the repo actually carries a SKILL.md. Opening the
   // detail live-checks the repo (server-side, cached 30 days) and
   // patches the card's fit in place — deliberately no items
   // refetch, so the card being read doesn't vanish from under a
@@ -1422,7 +1413,7 @@ export function App() {
   const stats = data?.stats;
   const facet = filterCountsQuery.data;
   const categoryOptions = (facet?.categories ?? []).filter((c) => c.count > 0);
-  const fitCounts = facet?.fit ?? { fit: 0, caution: 0, unfit: 0 };
+  const fitCounts = facet?.fit ?? { fit: 0, pending: 0, caution: 0, unfit: 0 };
   const sourceFacet = facet?.sources;
   const sourceCountById = new Map(
     (sourceFacet?.byId ?? []).map((s) => [s.sourceId, s.count]),
@@ -1468,7 +1459,28 @@ export function App() {
 
   const visible = items;
   const visibleKey = visible.map((i) => i.key).join("|");
-  pendingRef.current = data?.meta.translation.pending ?? 0;
+  // Current-page translation status for the header bar: of the rows
+  // on screen whose intro is English, how many already have the
+  // Chinese stored. Only shown while this page is translating —
+  // there is no whole-catalog queue behind it anymore.
+  let pageZhTotal = 0;
+  let pageZhDone = 0;
+  for (const item of visible) {
+    if (item.catalog) {
+      if (needsZh(item.catalog.description)) {
+        pageZhTotal += 1;
+        if (item.catalog.descriptionZh) pageZhDone += 1;
+      }
+    } else if (
+      item.installed &&
+      (needsZh(item.installed.intro) || needsZh(item.installed.introZh))
+    ) {
+      pageZhTotal += 1;
+      if (item.installed.introZh && !needsZh(item.installed.introZh)) {
+        pageZhDone += 1;
+      }
+    }
+  }
 
   useEffect(() => {
     const catalogIds: number[] = [];
@@ -1567,20 +1579,6 @@ export function App() {
     fetchInstalledStars.mutate(folders);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [visibleKey, installedStarsBlocked]);
-
-  useEffect(() => {
-    const timer = setInterval(() => {
-      if (pendingRef.current <= 0 || backlogBusyRef.current) return;
-      backlogBusyRef.current = true;
-      translateBacklog.mutate(undefined, {
-        onSettled: () => {
-          backlogBusyRef.current = false;
-        },
-      });
-    }, 20000);
-    return () => clearInterval(timer);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
 
   // Detail open = live SKILL.md check for an uninstalled standalone
   // repo whose form is unconfirmed (or whose check is 30+ days old).
@@ -1844,6 +1842,8 @@ export function App() {
             <span className="mt-1 block">
               未装的 Muse 适配初筛：适合{" "}
               <span className="mono font-semibold tabular-nums text-[var(--green)]">{fmtCount(data.stats.fitUninstalled.fit)}</span>
+              {" · "}待确认{" "}
+              <span className="mono font-semibold tabular-nums text-[var(--dim)]">{fmtCount(data.stats.fitUninstalled.pending)}</span>
               {" · "}谨慎{" "}
               <span className="mono font-semibold tabular-nums text-[var(--amber)]">{fmtCount(data.stats.fitUninstalled.caution)}</span>
               {" · "}不适合{" "}
@@ -1959,20 +1959,20 @@ export function App() {
           </div>
         )}
 
-        {data.meta.translation.pending > 0 && (
+        {translateVisible.isPending && pageZhTotal > pageZhDone && (
           <div className="mt-2 flex items-center gap-2" role="status">
             <span className="shrink-0 text-[11px] tabular-nums text-[var(--dim)]">
-              简介翻译 {data.meta.translation.done}/{data.meta.translation.total}
+              本页简介翻译 {pageZhDone}/{pageZhTotal}
             </span>
             <span className="h-1 min-w-0 flex-1 overflow-hidden rounded-full bg-[var(--surface-alt)]">
               <span
                 className="block h-full rounded-full bg-[var(--accent)] transition-[width] duration-500"
                 style={{
-                  width: `${Math.min(100, Math.round((data.meta.translation.done / Math.max(1, data.meta.translation.total)) * 100))}%`,
+                  width: `${Math.min(100, Math.round((pageZhDone / Math.max(1, pageZhTotal)) * 100))}%`,
                 }}
               />
             </span>
-            <span className="shrink-0 text-[11px] text-[var(--dim)]">当前页优先</span>
+            <span className="shrink-0 text-[11px] text-[var(--dim)]">只译当前页</span>
           </div>
         )}
 
@@ -2772,8 +2772,8 @@ export function App() {
           <div className="min-h-0 flex-1 overflow-y-auto pb-safe">
             <p className="px-4 pb-1 pt-1 text-xs leading-relaxed text-[var(--dim)]">
               按有没有 SKILL.md、底层依赖云端能不能跑（ffmpeg / 代码动画能，GPU /
-              付费接口 / 桌面应用不能）、许可和安全评级做的初筛。独立仓库展开详情时会现查仓库有没有
-              SKILL.md，查到带说明书且没有其他拦截就改适合。已安装的默认适合。
+              付费接口 / 桌面应用不能）、许可和安全评级做的初筛。独立仓库还没查有没有
+              SKILL.md 时先标待确认，展开详情现查仓库，查到带说明书且没有其他拦截就改适合，查不到改谨慎。已安装的默认适合。
             </p>
             {facetHint}
             {facetStatus}
@@ -2802,10 +2802,23 @@ export function App() {
                 }}
               />
               )}
+              {fitCounts.pending > 0 && (
+              <SheetOption
+                label="待确认"
+                sub="独立仓库还没查有没有 SKILL.md，展开详情现查，查完再判适合还是谨慎"
+                count={fitCounts.pending}
+                selected={fitFilter === "pending"}
+                onSelect={() => {
+                  setFitFilter("pending");
+                  resetList();
+                  setSheet(null);
+                }}
+              />
+              )}
               {fitCounts.caution > 0 && (
               <SheetOption
                 label="谨慎"
-                sub="要自备 Key、许可受限，或还没确认是 skill 形态（展开详情现查）"
+                sub="安全评级谨慎、要自备 Key、许可受限，或查过没找到 SKILL.md"
                 count={fitCounts.caution}
                 selected={fitFilter === "caution"}
                 onSelect={() => {

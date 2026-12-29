@@ -52,7 +52,7 @@ export const catalogEntries = sqliteTable("catalog_entries", {
   // description / translation / fit label. LIKE-matched server-side.
   searchText: text("search_text").notNull().default(""),
   // 1 when the description is mostly English and wants a Chinese
-  // translation, so translation progress is an indexed count.
+  // translation (page-scoped: only rows actually viewed translate).
   descNeedsZh: integer("desc_needs_zh").notNull().default(0),
   // Cross-source dedup: the same skill (same lower(full_name) —
   // owner/repo or owner/repo/path) listed by several sources shows
@@ -64,7 +64,7 @@ export const catalogEntries = sqliteTable("catalog_entries", {
   // recomputePrimary in catalog-index.ts).
   isPrimary: integer("is_primary").notNull().default(1),
   // Live SKILL.md check for standalone-repo entries: the fit screen
-  // caps an unconfirmed standalone repo at 谨慎， so opening its
+  // marks an unchecked standalone repo 待确认， so opening its
   // detail checks the repo itself (root / common skill locations)
   // and stores the outcome here. skillMdPath non-empty = found at
   // that path; checkedAt set with empty path = looked, not found in

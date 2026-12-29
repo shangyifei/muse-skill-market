@@ -11,7 +11,6 @@
 - [muse-grok-x-search](https://github.com/kgmkm/muse-grok-x-search) — Grok搜X实时讨论（多份X清单重复出现；可能需Grok额度）
 - [x-reader](https://github.com/runesleo/x-reader) — X阅读（X清单收录）
 - [Agent Reach](https://github.com/Panniantong/Agent-Reach) — 多渠道全网信息获取（多份X清单重复出现；登录/cookie渠道需谨慎）
-- [telegram-resource-search](https://github.com/lwssfxhj/telegram-resource-search) — Telegram资源搜索（X清单收录）
 
 ## 学习/管理
 
@@ -57,7 +56,6 @@
 - [taste-skill](https://github.com/Leonxlnx/taste-skill) — 去模板味/版式审美（X设计清单收录）
 - [impeccable](https://github.com/pbakaus/impeccable) — 设计细节打磨（X设计清单收录）
 - [hallmark](https://github.com/Nutlope/hallmark) — 去AI塑料感（X设计清单收录）
-- [unslop](https://github.com/Jonnyhlkw/unslop) — 去AI味文案界面（X设计清单收录）
 - [no-slop-ui](https://github.com/LeoStehlik/no-slop-ui) — 后台UI整理（X设计清单收录）
 - [design-anti-slop](https://github.com/prathameshagrawal/design-anti-slop) — 结构去AI味审查（X设计清单收录）
 - [ibelick/skills](https://github.com/ibelick/skills) — 提取参考站审美等技能（X设计清单收录）

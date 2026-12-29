@@ -1,6 +1,6 @@
 ---
 name: muse-skill-market
-description: 技能集市（muse-skill-market）。用户说打开技能集市、做 skills 管理面板、skill 太多记不清、想看已安装和未安装的 skill、找新 skill、加 skill 源、判断哪些 skill 适合 Muse 使用、标记想装时使用。带线上原版面板源码（space/，React Space，24个动作）；首次使用由大模型逐字节复制 space/ 源码并通过 Muse 平台构建 Space，需要时间、不是一键导入秒开；面板先交付可用，十一个默认源里首次只自动入库三源（本地 X热门Skill 82 条、awesome-muse-skills、awesome-claude-video-skills）后台并行拉取、串行入库、先入完先上架，顶部显示入库进度，其余八源只列在源管理、手动同步才入库，不用等约七万条入完。盘点本机已安装技能，整表收录十个公开目录源（原五源含 Composio 清单与 agent-skills-hub 公开索引，外加 anthropics/skills、github/awesome-copilot、anthropics/knowledge-work-plugins、hesreallyhim/awesome-claude-code、VoltAgent/awesome-agent-skills 五个质量源，跨源去重合并）加本地 X热门Skill 清单，服务端分页缓存、入库进度、已安装星数解析与记忆来源回填，已装未装分开，中文分类、Muse 适配标记（适合/谨慎/不适合）、搜索筛选，生成手机电脑都能看的管理面板。只读盘点，不擅自安装任何 skill，安装前必须审计并经用户确认。图标 icon.webp 先保留，Muse 暂不支持自定义 Space 图标，安装后图标由 Muse 自动生成。
+description: 技能集市（muse-skill-market）。用户说打开技能集市、做 skills 管理面板、skill 太多记不清、想看已安装和未安装的 skill、找新 skill、加 skill 源、判断哪些 skill 适合 Muse 使用、标记想装时使用。带线上原版面板源码（space/，React Space，23个动作）；首次使用由大模型逐字节复制 space/ 源码并通过 Muse 平台构建 Space，需要时间、不是一键导入秒开；面板先交付可用，十一个默认源里首次只自动入库三源（本地 X热门Skill 80 条、awesome-muse-skills、awesome-claude-video-skills）后台并行拉取、串行入库、先入完先上架，顶部显示入库进度，其余八源只列在源管理、手动同步才入库，不用等约七万条入完。盘点本机已安装技能，整表收录十个公开目录源（原五源含 Composio 清单与 agent-skills-hub 公开索引，外加 anthropics/skills、github/awesome-copilot、anthropics/knowledge-work-plugins、hesreallyhim/awesome-claude-code、VoltAgent/awesome-agent-skills 五个质量源，跨源去重合并）加本地 X热门Skill 清单，服务端分页缓存、入库进度、已安装星数解析与记忆来源回填，已装未装分开，中文分类、Muse 适配标记（适合/谨慎/不适合/待确认）、搜索筛选，生成手机电脑都能看的管理面板。只读盘点，不擅自安装任何 skill，安装前必须审计并经用户确认。图标 icon.webp 先保留，Muse 暂不支持自定义 Space 图标，安装后图标由 Muse 自动生成。
 ---
 
 # 技能集市（muse-skill-market）
@@ -9,7 +9,7 @@ description: 技能集市（muse-skill-market）。用户说打开技能集市�
 
 **先说清安装实际怎么走：** 首次使用不是一键导入现成面板。Muse（大模型）要读取 `space/` 原版源码、逐字节复制（白名单三处除外），再通过 Muse 平台构建 Space，**这一步需要时间，通常几分钟，必须如实告诉用户在构建，不要承诺秒开**。
 
-**面板先交付、首次只自动入库三源：** 建好 Space 就先交付，面板打开即可用，不用等约七万条全部入完。十一个默认源里，首次只自动入库本地 X热门Skill（82 条内嵌清单）、awesome-muse-skills、awesome-claude-video-skills 三源，由 `ensureDefaultSources` 后台**并行拉取、串行入库、先入完的先上架**（构建交付后系统触发；打开时若还没开始会自动触发一次），顶部显示入库进度与每源拉取中/入库中状态。其余八个默认源只列在源管理、不自动入库，想用时手动点「同步」（手动同步后每日刷新会带上它，从未手动同步的不会被每日刷新自动入库）。拉取失败的源如实标注、可在源管理点同步重试；用户移除过的默认源不自动加回，只能点源管理「恢复默认源」。
+**面板先交付、首次只自动入库三源：** 建好 Space 就先交付，面板打开即可用，不用等约七万条全部入完。十一个默认源里，首次只自动入库本地 X热门Skill（80 条内嵌清单）、awesome-muse-skills、awesome-claude-video-skills 三源，由 `ensureDefaultSources` 后台**并行拉取、串行入库、先入完的先上架**（构建交付后系统触发；打开时若还没开始会自动触发一次），顶部显示入库进度与每源拉取中/入库中状态。其余八个默认源只列在源管理、不自动入库，想用时手动点「同步」（手动同步后每日刷新会带上它，从未手动同步的不会被每日刷新自动入库）。拉取失败的源如实标注、可在源管理点同步重试；用户移除过的默认源不自动加回，只能点源管理「恢复默认源」。
 
 ## 铁律（先读这一段）
 
@@ -25,7 +25,7 @@ description: 技能集市（muse-skill-market）。用户说打开技能集市�
 | 功能 | 落地方式 |
 |---|---|
 | 📦 已装盘点 | 脚本只读扫描系统与自定义技能目录，解析每个 SKILL.md |
-| 🌐 十一源收录 | 本地 X热门Skill（82 条，内嵌面板）+ 十个公开目录源整表解析（跨源去重），可贴 GitHub 链接添加新源；首次只自动入库三源，其余八源手动同步 |
+| 🌐 十一源收录 | 本地 X热门Skill（80 条，内嵌面板）+ 十个公开目录源整表解析（跨源去重），可贴 GitHub 链接添加新源；首次只自动入库三源，其余八源手动同步 |
 | 🚦 适配标记 | 适合（绿）/ 谨慎（黄）/ 不适合（红），点开看判定依据 |
 | 🔎 搜索筛选 | 名字/用途/分类搜索，分类/来源/适配/星数筛选，全部/已安装/未安装/想装四页签 |
 | ⭐ 想装清单 | 未装的可标记想装、写备注，一键复制安装请求发给 Muse |
@@ -47,7 +47,7 @@ description: 技能集市（muse-skill-market）。用户说打开技能集市�
 9. **hesreallyhim/awesome-claude-code** —— 手工精选生态目录，只收其 Skills 节。
 10. **VoltAgent/awesome-agent-skills** —— 按发布团队分组的手工精选链接清单。
 
-跨源重复按名字/链接去重合并，详情显示多个来源。本地清单 `references/x-hot-skills.md` / `.json` 收录 X 热门 skill 82 条（去重，未逐个安装实测，装前审计；高权限类单独标注）。
+跨源重复按名字/链接去重合并，详情显示多个来源。本地清单 `references/x-hot-skills.md` / `.json` 收录 X 热门 skill 80 条（去重，未逐个安装实测，装前审计；高权限类单独标注）。
 
 添加新源：贴任意 GitHub 仓库链接。带 `catalog.csv` 或 `skills_index.json` 的清单仓库整表收录；普通清单仓库解析 README 里的仓库链接；单个 skill 仓库收录它自身。
 
@@ -107,7 +107,7 @@ python3 scripts/inventory.py --json catalog.json --md catalog.md
 
 ## 服务端分页、入库进度与已装星数（面板必须实现）
 
-- **服务端分页缓存**：目录七万量级，搜索/分类/来源/适配筛选/星数排序/分页全在服务端，前端只拉当前页；分类与适配计数预聚合；源数据、翻译、星数缓存服务端，过期后台刷新。禁止整表下发前端过滤。
+- **服务端分页缓存**：目录七万量级，搜索/分类/来源/适配筛选/星数排序/分页全在服务端，前端只拉当前页；分类与适配计数预聚合；源数据、星数缓存服务端，过期后台刷新；中文简介只译当前页、翻页再译下一页，译完缓存，不后台续译全库。禁止整表下发前端过滤。
 - **后台入库进度**：首次只自动入库三源并行拉取、串行入库、先入完先上架，面板先交付可用；顶部入库进度+失败数+正在处理的源，源管理每源状态（待手动同步/等待入库/拉取中/入库中/已上架/入库失败）；入库期间加源/移除/同步禁用，面板只读快路径不堵查询，加载失败自动重试并提示可能正在入库。加源/同步分块入库带进度。
 - **已安装星数解析**：来源链接 → 目录同名 → GitHub 同名搜索（唯一同名或星数碾压才认）；子目录标「源仓库 ★」；系统自带不显示；认不准显示「星数查不到 · 去搜 ↗」跳 GitHub 按名搜（星数降序），详情「存来源」贴链接即查星数。
 - **记忆来源回填**：查不到时从记忆/安装记录找有证据来源回填（脚本 `--memory-sources`），标「来源：记忆/安装记录」，只填空缺、不覆盖手填、无证据不猜。
@@ -121,11 +121,11 @@ python3 scripts/inventory.py --json catalog.json --md catalog.md
 
 - [ ] `space/` 逐字节复制，`sha256sum -c CHECKSUMS.sha256` 通过（白名单三处逐项声明：seed.ts 本人盘点、MEMORY_SOURCES 本人回填、slug/package name）
 - [ ] 已如实告知：首次构建需要时间、不是一键导入秒开；面板先交付可用，首次只自动入库三源后台并行拉取、串行入库、先入完先上架，顶部有入库进度，其余八源在源管理手动同步
-- [ ] 服务端动作共 24 个：getPanel、queryItems、getFilterCounts、suggestItems、ensureServerIndex、seedInitial、ensureSources、ensureBigSources、ensureQualitySources、ensureDefaultSources、ensureMemorySources、addSource、syncSource、removeSource、setMark、refreshInventory、saveInventory、translateVisible、fetchStarsVisible、fetchInstalledStars、setInstalledSource、translateBacklog、refreshAll、checkSkillMd
+- [ ] 服务端动作共 23 个：getPanel、queryItems、getFilterCounts、suggestItems、ensureServerIndex、seedInitial、ensureSources、ensureBigSources、ensureQualitySources、ensureDefaultSources、ensureMemorySources、addSource、syncSource、removeSource、setMark、refreshInventory、saveInventory、translateVisible、fetchStarsVisible、fetchInstalledStars、setInstalledSource、refreshAll、checkSkillMd
 - [ ] 已如实告知图标暂不支持自定义，icon.webp 先保留，安装后图标由 Muse 自动生成
 - [ ] 概览三行原文案只换数字，口径标注只在源管理里，手机首屏不撑长
 - [ ] 四页签全部/已安装/未安装/想装，分类/来源/适配/星数四筛选，筛选计数按已选过滤、0 条选项隐藏
 - [ ] 卡片有星数（子目录标「源仓库 ★」、查不到显示「星数查不到 · 去搜 ↗」）和中文简介，星数排序按显示数字降序
 - [ ] 服务端分页每页 60 条，搜索联想、想装/备注、重新盘点保标记、源增删同步、深色模式、手机底部抽屉/电脑弹窗都可用
-- [ ] 十一个默认源齐全（本地 X热门Skill 82 条 + 原五源 + 五个质量源，跨源去重），hub 只收公开索引 ≥5 星并标注口径；面板先交付可用，首次只自动入库三源（本地 X热门Skill、awesome-muse-skills、awesome-claude-video-skills）后台并行拉取、串行入库、先入完先上架，其余八源只列在源管理待手动同步，顶部入库进度、入库不堵面板，失败源可同步重试、移除过的默认源不自动加回
+- [ ] 十一个默认源齐全（本地 X热门Skill 80 条 + 原五源 + 五个质量源，跨源去重），hub 只收公开索引 ≥5 星并标注口径；面板先交付可用，首次只自动入库三源（本地 X热门Skill、awesome-muse-skills、awesome-claude-video-skills）后台并行拉取、串行入库、先入完先上架，其余八源只列在源管理待手动同步，顶部入库进度、入库不堵面板，失败源可同步重试、移除过的默认源不自动加回
 - [ ] 仓库与面板里无任何个人数据：无他人已装清单、无收藏备注、无账号信息

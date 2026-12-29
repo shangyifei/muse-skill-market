@@ -20,7 +20,7 @@
     "https://x.com/Jinchuanshuo/status/2137700877569835276",
     "https://x.com/Qianliyyds/status/2137766514988343328"
   ],
-  "count": 82,
+  "count": 80,
   "items": [
     {
       "repo": "Jonnyhlkw/muse-xkit",
@@ -84,15 +84,6 @@
       "signal": "多份X清单重复出现",
       "caution": "登录/cookie渠道需谨慎",
       "url": "https://github.com/Panniantong/Agent-Reach"
-    },
-    {
-      "repo": "lwssfxhj/telegram-resource-search",
-      "name": "telegram-resource-search",
-      "category": "X/信息获取",
-      "description_zh": "Telegram资源搜索",
-      "signal": "X清单收录",
-      "caution": "",
-      "url": "https://github.com/lwssfxhj/telegram-resource-search"
     },
     {
       "repo": "shuo4476-ship-it/muse-active-learning",
@@ -399,15 +390,6 @@
       "signal": "X设计清单收录",
       "caution": "",
       "url": "https://github.com/Nutlope/hallmark"
-    },
-    {
-      "repo": "Jonnyhlkw/unslop",
-      "name": "unslop",
-      "category": "设计",
-      "description_zh": "去AI味文案界面",
-      "signal": "X设计清单收录",
-      "caution": "",
-      "url": "https://github.com/Jonnyhlkw/unslop"
     },
     {
       "repo": "LeoStehlik/no-slop-ui",

@@ -255,12 +255,19 @@ export function categoryLabel(category: string): string {
   return CATEGORY_ZH[category.trim().toLowerCase()] ?? category;
 }
 
-export type FitLevel = "fit" | "caution" | "unfit";
+export type FitLevel = "fit" | "pending" | "caution" | "unfit";
 export const FIT_LABEL: Record<FitLevel, string> = {
   fit: "适合",
+  pending: "待确认",
   caution: "谨慎",
   unfit: "不适合",
 };
+
+export function isFitLevel(value: string): value is FitLevel {
+  return (
+    value === "fit" || value === "pending" || value === "caution" || value === "unfit"
+  );
+}
 
 // Muse 适配初筛 for an uninstalled catalog entry. The panel has no
 // per-skill dependency manifest, so this is a transparent rule screen
@@ -274,7 +281,15 @@ export const FIT_LABEL: Record<FitLevel, string> = {
 // desktop app / real device). It is a first screen for browsing, not
 // a per-skill audit: the detail view says so, and install still
 // audits first. An installed claim overrides the result to 适合.
+// An unchecked standalone repo whose verdict actually depends on
+// the SKILL.md check screens 待确认, not 谨慎 — nobody has looked at
+// the repo yet, so claiming 谨慎 would be a verdict without the
+// check. Verdicts the check cannot change (a CAUTION safety rating
+// caps at 谨慎 either way; a GPU/private-key hard blocker is 不适合
+// either way) keep their level with the reason stated.
 export type SkillForm = "subdir" | "standalone" | "confirmed" | "missing";
+const STANDALONE_UNCHECKED_REASON =
+  "独立仓库，还没查有没有 SKILL.md（展开详情会现查仓库）";
 const FIT_TEXT_CATEGORIES = new Set([
   "writing", "document-processing", "spreadsheet-processing",
   "presentation-processing", "research", "marketing", "seo",
@@ -349,7 +364,7 @@ export function museFitCatalog(
   } else if (form === "missing") {
     reasons.push("已查仓库：根目录等常见位置没找到 SKILL.md，可能是整套系统");
   } else {
-    reasons.push("独立仓库，未确认带 SKILL.md，可能是整套系统（展开详情会现查仓库）");
+    reasons.push(STANDALONE_UNCHECKED_REASON);
   }
   if (safety === "SAFE") {
     score += 1;
@@ -423,6 +438,11 @@ export function museFitCatalog(
   if (blockerHit) level = "unfit";
   if (level === "fit" && safety === "CAUTION") {
     level = "caution";
+  }
+  // A CAUTION safety rating is often the whole reason a verdict is
+  // already determined before the SKILL.md check; always state it,
+  // or the card reads 谨慎 with only "还没查" as the explanation.
+  if (safety === "CAUTION" && level !== "unfit") {
     reasons.unshift("安全评级：谨慎");
   }
   if (level === "fit" && softHit) level = "caution";
@@ -433,6 +453,36 @@ export function museFitCatalog(
     level = "caution";
   }
   if (!reasons.length) reasons.push("简介里没有明显的依赖信号，装前审计确认");
+  // Unchecked standalone repo: if the SKILL.md check could still
+  // move the verdict （查到带说明书 → 适合，查不到 → 谨慎）, the
+  // honest label until someone looks is 待确认. If both outcomes
+  // land on the same level, that verdict is already determined by
+  // the other signals and stands as-is.
+  if (form === "standalone") {
+    const ifConfirmed = museFitCatalog(
+      "confirmed",
+      safetyRaw,
+      category,
+      rawText,
+      skillMdPath,
+    ).level;
+    const ifMissing = museFitCatalog(
+      "missing",
+      safetyRaw,
+      category,
+      rawText,
+      skillMdPath,
+    ).level;
+    if (ifConfirmed !== ifMissing) {
+      return {
+        level: "pending",
+        reasons: [
+          "独立仓库还没查有没有 SKILL.md，展开详情现查仓库，查完再判适合还是谨慎",
+          ...reasons.filter((r) => r !== STANDALONE_UNCHECKED_REASON),
+        ].slice(0, 3),
+      };
+    }
+  }
   return { level, reasons: reasons.slice(0, 3) };
 }
 
@@ -447,11 +497,6 @@ export type CatalogEntryLike = {
   // ships Chinese search words + tags per entry), folded into the
   // search blob so Chinese queries match before any translation.
   searchExtra?: string;
-  // Bulk sources whose descriptions translate on view only: excluded
-  // from the backlog queue / progress count (61k machine translations
-  // of rows nobody opened would drain forever), while translateVisible
-  // still translates whatever is actually on screen.
-  skipBacklogTranslate?: boolean;
   // Live SKILL.md check outcome carried over a resync (see
   // checkSkillMd): path found, or checked-at with empty path.
   skillMdPath?: string;
@@ -508,11 +553,7 @@ export function catalogIndexFields(entry: CatalogEntryLike, descriptionZh: strin
     catLabel,
     searchText:
       `${fitText} ${entry.searchExtra ?? ""} muse适配${FIT_LABEL[fit.level]}${form === "confirmed" ? " 带skill.md 已确认skill" : ""}`.toLowerCase(),
-    descNeedsZh: entry.skipBacklogTranslate
-      ? 0
-      : needsZh(entry.description)
-        ? 1
-        : 0,
+    descNeedsZh: needsZh(entry.description) ? 1 : 0,
   };
 }
 
@@ -534,7 +575,7 @@ export function skillMdRefitFields(
     skillMdPath,
   );
   let searchText = row.searchText.replace(
-    /muse适配(适合|谨慎|不适合)/,
+    /muse适配(适合|待确认|谨慎|不适合)/,
     `muse适配${FIT_LABEL[fit.level]}`,
   );
   if (skillMdPath && !searchText.includes("带skill.md")) {
@@ -791,11 +832,21 @@ export async function recomputePrimary(
 // pagination refactor (fit_level '' marks them), then claims. New
 // rows are indexed at store time, so after the flag is set this is a
 // no-op; called lazily from the panel queries and once post-submit.
+// The wrapper also runs the one-time 待确认 refit below.
 export async function ensureCatalogIndex(
   ctx: Ctx,
   knownMeta?: Record<string, string>,
 ): Promise<{ backfilled: number }> {
   const meta = knownMeta ?? (await getMeta(ctx));
+  const result = await ensureCatalogIndexInner(ctx, meta);
+  await ensureFitPending(ctx, meta);
+  return result;
+}
+
+async function ensureCatalogIndexInner(
+  ctx: Ctx,
+  meta: Record<string, string>,
+): Promise<{ backfilled: number }> {
   if (meta["catalog_index_v1"] === "1") {
     // Cross-source dedup backfill (is_primary, migration 0010): one
     // full re-pick for rows stored before dedup existed. Skipped
@@ -849,6 +900,131 @@ export async function ensureCatalogIndex(
   await setMeta(ctx, "catalog_index_v1", "1");
   await setMeta(ctx, "catalog_dedup_v1", "1");
   return { backfilled };
+}
+
+// One-time refit for rows stored before the 待确认 level existed:
+// an unchecked standalone repo used to screen 谨慎 purely because
+// nobody had looked for its SKILL.md. Recompute those rows with the
+// current screen (verdicts the check cannot change keep their level;
+// only the reason wording refreshes). New rows are screened at store
+// time, so after the flag this is a no-op. Skipped while a source
+// import is running — rows landing then already use the new screen,
+// and the next panel open after the import picks this up.
+async function ensureFitPending(
+  ctx: Ctx,
+  meta: Record<string, string>,
+): Promise<void> {
+  if (meta["fit_pending_v2"] === "1") return;
+  const importActive = (key: string, freshMs: number): boolean => {
+    try {
+      const progress = meta[key]
+        ? (JSON.parse(meta[key]) as { startedAt?: string; updatedAt?: string })
+        : null;
+      const stamp = progress?.updatedAt ?? progress?.startedAt;
+      return !!stamp && Date.now() - new Date(stamp).getTime() < freshMs;
+    } catch {
+      return false;
+    }
+  };
+  if (
+    importActive("sync_progress", 15 * 60_000) ||
+    importActive("bootstrap_progress", 5 * 60_000)
+  ) {
+    return;
+  }
+  const db = ctx.db<typeof schema>();
+  const c = schema.catalogEntries;
+  let changed = 0;
+  let lastId = 0;
+  for (;;) {
+    const rows = await db
+      .select({
+        id: c.id,
+        fullName: c.fullName,
+        repoName: c.repoName,
+        url: c.url,
+        description: c.description,
+        descriptionZh: c.descriptionZh,
+        category: c.category,
+        catLabel: c.catLabel,
+        safety: c.safety,
+        fitLevel: c.fitLevel,
+        fitReasons: c.fitReasons,
+      })
+      .from(c)
+      .where(
+        sql`${c.id} > ${lastId}
+          AND ${c.skillMdCheckedAt} IS NULL
+          AND ${c.fitLevel} <> ''
+          AND instr(${c.url}, '/tree/') = 0
+          AND instr(${c.url}, 'officialskills.sh/') = 0`,
+      )
+      .orderBy(asc(c.id))
+      .limit(5000);
+    if (!rows.length) break;
+    lastId = rows[rows.length - 1]?.id ?? lastId;
+    // Group identical outcomes so tens of thousands of rows update
+    // in a few hundred statements, not one write per row. The
+    // search blob's fit token swaps in SQL, preserving the source
+    // keywords and appended translations already in the blob.
+    const groups = new Map<
+      string,
+      { level: FitLevel; reasons: string; oldLevel: string; ids: number[] }
+    >();
+    for (const row of rows) {
+      const fit = museFitCatalog(
+        "standalone",
+        row.safety,
+        row.category,
+        fitTextOf(row, row.catLabel, row.descriptionZh),
+      );
+      const reasons = JSON.stringify(fit.reasons);
+      if (fit.level === row.fitLevel && reasons === row.fitReasons) continue;
+      const key = `${row.fitLevel}\n${fit.level}\n${reasons}`;
+      const group = groups.get(key) ?? {
+        level: fit.level,
+        reasons,
+        oldLevel: row.fitLevel,
+        ids: [],
+      };
+      group.ids.push(row.id);
+      groups.set(key, group);
+      changed++;
+    }
+    const statements: BatchItem<"sqlite">[] = [];
+    for (const group of groups.values()) {
+      const oldToken = isFitLevel(group.oldLevel)
+        ? `muse适配${FIT_LABEL[group.oldLevel]}`
+        : "";
+      const newToken = `muse适配${FIT_LABEL[group.level]}`;
+      for (let i = 0; i < group.ids.length; i += 500) {
+        statements.push(
+          db
+            .update(c)
+            .set({
+              fitLevel: group.level,
+              fitReasons: group.reasons,
+              ...(oldToken && oldToken !== newToken
+                ? {
+                    searchText: sql`replace(${c.searchText}, ${oldToken}, ${newToken})`,
+                  }
+                : {}),
+            })
+            .where(inArray(c.id, group.ids.slice(i, i + 500))),
+        );
+      }
+    }
+    for (let i = 0; i < statements.length; i += 200) {
+      const chunk = statements.slice(i, i + 200);
+      const [first, ...rest] = chunk;
+      if (first) await db.batch([first, ...rest]);
+    }
+    if (rows.length < 5000) break;
+    // Let panel queries interleave with the scan on a big catalog.
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  }
+  if (changed) await bumpDataVersion(ctx);
+  await setMeta(ctx, "fit_pending_v2", "1");
 }
 
 // ---------- Unified item view (catalog ∪ unclaimed installed) ----------
@@ -1155,11 +1331,21 @@ export async function getAggregates(
   ) {
     try {
       const cached = JSON.parse(meta["panel_aggregates"]) as PanelAggregates;
-      // Aggregates cached before cross-source dedup lack the field;
-      // recompute rather than serve counts that include duplicates.
-      if (typeof cached.stats?.duplicatesMerged === "number") return cached;
+      // Aggregates cached before cross-source dedup lack the field,
+      // and ones cached before the 待确认 fit level lack its count;
+      // recompute rather than serve counts that miss either.
+      const cacheCurrent =
+        typeof cached.stats?.duplicatesMerged === "number" &&
+        typeof cached.stats?.fitUninstalled?.pending === "number";
+      if (cacheCurrent) return cached;
       if (opts?.serveStale) {
-        cached.stats.duplicatesMerged = 0;
+        cached.stats.duplicatesMerged ??= 0;
+        if (cached.stats.fitUninstalled) {
+          cached.stats.fitUninstalled.pending ??= 0;
+        }
+        for (const tab of Object.values(cached.tabs ?? {})) {
+          if (tab.fit) tab.fit.pending ??= 0;
+        }
         return cached;
       }
     } catch {
@@ -1187,7 +1373,12 @@ export async function getAggregates(
         FROM catalog_entries`,
   )) as { raw: number; primary_n: number }[];
 
-  const emptyFit = (): Record<FitLevel, number> => ({ fit: 0, caution: 0, unfit: 0 });
+  const emptyFit = (): Record<FitLevel, number> => ({
+    fit: 0,
+    pending: 0,
+    caution: 0,
+    unfit: 0,
+  });
   const tabDefs: Record<TabId, (g: GroupRow) => boolean> = {
     all: () => true,
     installed: (g) => g.is_installed === 1,
@@ -1203,7 +1394,7 @@ export async function getAggregates(
     for (const g of groups) {
       if (!inTab(g)) continue;
       count += g.n;
-      if (g.fit === "fit" || g.fit === "caution" || g.fit === "unfit") fit[g.fit] += g.n;
+      if (isFitLevel(g.fit)) fit[g.fit] += g.n;
       if (g.category) catCounts.set(g.category, (catCounts.get(g.category) ?? 0) + g.n);
     }
     tabs[tab] = {
@@ -1220,7 +1411,7 @@ export async function getAggregates(
   for (const g of groups) {
     if (g.is_catalog === 1 && g.is_installed === 0) {
       uninstalled += g.n;
-      if (g.fit === "fit" || g.fit === "caution" || g.fit === "unfit") {
+      if (isFitLevel(g.fit)) {
         fitUninstalled[g.fit] += g.n;
       }
     }
@@ -1511,7 +1702,7 @@ export async function queryItems(
     const category = cat?.category || inst?.category || "";
     const fit: FitLevel = inst
       ? "fit"
-      : cat && (cat.fitLevel === "fit" || cat.fitLevel === "caution" || cat.fitLevel === "unfit")
+      : cat && isFitLevel(cat.fitLevel)
         ? cat.fitLevel
         : "caution";
     let fitReasons: string[] = [];
@@ -1646,7 +1837,7 @@ export async function filterCounts(
 
   const catCounts = new Map<string, number>();
   let categoryTotal = 0;
-  const fit: Record<FitLevel, number> = { fit: 0, caution: 0, unfit: 0 };
+  const fit: Record<FitLevel, number> = { fit: 0, pending: 0, caution: 0, unfit: 0 };
   let fitTotal = 0;
   const sources = { total: 0, custom: 0, system: 0, byId: [] as { sourceId: number; count: number }[] };
   const byId = new Map<number, number>();
@@ -1664,7 +1855,7 @@ export async function filterCounts(
     }
     if (matchSource(g) && matchCategory(g) && (singleSource || representative)) {
       fitTotal += g.n;
-      if (g.fit === "fit" || g.fit === "caution" || g.fit === "unfit") fit[g.fit] += g.n;
+      if (isFitLevel(g.fit)) fit[g.fit] += g.n;
     }
     if (matchCategory(g) && matchFit(g)) {
       if (representative) {
