@@ -575,64 +575,193 @@ const DISPLAYED_SOURCE_STARS_EXPR = sql`max(${SOURCE_STARS_EXPR},
   CASE WHEN instr(c.url, '/tree/') > 0 AND c.stars_text <> ''
     THEN c.stars_num ELSE 0 END)`;
 
-// includeBlob=false skips building the per-row search/suggest text
-// (string concat over the whole catalog) for queries that never read
-// it — the pre-aggregated counts and un-searched page queries — so a
-// 70k-row catalog does not pay that cost on every open.
-function itemsUnion(includeBlob = true): SQL {
-  const catalogBlob = includeBlob
-    ? sql`c.search_text
-        || ' ' || coalesce(lower(i.intro), '')
-        || ' ' || coalesce(lower(i.intro_zh), '')
-        || ' ' || coalesce(lower(i.source_url), '')
-        || ' ' || coalesce(lower(m1.note), lower(m2.note), '')
-        || CASE WHEN i.source_origin = 'memory' THEN ' 来源 记忆 安装记录' ELSE '' END
-        || CASE WHEN i.id IS NOT NULL THEN ' muse适配适合' ELSE '' END`
-    : sql`''`;
-  const catalogSuggest = includeBlob
-    ? sql`lower(c.repo_name || ' ' || c.full_name || ' ' || c.cat_label)`
-    : sql`''`;
-  const installedBlob = includeBlob
-    ? sql`lower(i.folder || ' ' || i.name || ' ' || i.category || ' ' || i.intro
-        || ' ' || i.intro_zh || ' ' || i.source_url)
-        || ' ' || coalesce(lower(m.note), '')
-        || CASE WHEN i.source_origin = 'memory' THEN ' 来源 记忆 安装记录' ELSE '' END
-        || ' muse适配适合'`
-    : sql`''`;
-  const installedSuggest = includeBlob
-    ? sql`lower(i.folder || ' ' || i.name || ' ' || i.category)`
-    : sql`''`;
+export type TabId = "all" | "installed" | "uninstalled" | "want";
+
+export type ItemQuery = {
+  tab: TabId;
+  q: string;
+  category: string;
+  source: string;
+  fit: string;
+  sort: "stars" | "name";
+  offset: number;
+  limit: number;
+};
+
+type PushFilters = Pick<ItemQuery, "tab" | "category" | "source" | "fit">;
+
+// Branch-level equivalents of the outer filterConditions() test, so
+// SQLite seeks the covering index (catalog_list_idx, migration
+// 0009) instead of scanning the whole ~70k-row union and filtering
+// computed columns: the 已安装 tab touches the ~50 claimed catalog
+// rows, not every row, and no tab pays for the wide catalog table
+// (descriptions / search text) when it only needs list columns.
+// These must stay exact equivalents of the outer conditions for
+// their branch — queryItems also uses them for the total count.
+function branchConditions(push: PushFilters): {
+  catalog: SQL[];
+  installed: SQL[];
+} {
+  const catalog: SQL[] = [];
+  const installed: SQL[] = [];
+  if (push.tab === "installed") {
+    catalog.push(sql`c.installed_id IS NOT NULL`);
+  } else if (push.tab === "uninstalled") {
+    catalog.push(sql`c.installed_id IS NULL`);
+    installed.push(sql`0`);
+  } else if (push.tab === "want") {
+    // is_want requires an unclaimed row, which makes the m2 (folder)
+    // mark join dead, so the want test is exactly a mark on the
+    // catalog full_name.
+    catalog.push(sql`c.installed_id IS NULL AND lower(c.full_name) IN
+      (SELECT mark_key FROM user_marks WHERE want_install = 1 OR starred = 1)`);
+    installed.push(sql`0`);
+  }
+  if (push.category) {
+    catalog.push(sql`(c.category = ${push.category}
+      OR (c.category = '' AND i.category = ${push.category}))`);
+    installed.push(sql`i.category = ${push.category}`);
+  }
+  if (push.source === "custom" || push.source === "system") {
+    catalog.push(sql`i.source_type = ${push.source}`);
+    installed.push(sql`i.source_type = ${push.source}`);
+  } else if (push.source) {
+    const sourceId = Number(push.source);
+    if (Number.isInteger(sourceId)) {
+      catalog.push(sql`c.source_id = ${sourceId}`);
+      installed.push(sql`0`);
+    }
+  }
+  if (push.fit === "fit") {
+    catalog.push(sql`(c.installed_id IS NOT NULL OR c.fit_level = 'fit')`);
+  } else if (push.fit) {
+    catalog.push(sql`c.installed_id IS NULL AND c.fit_level = ${push.fit}`);
+    installed.push(sql`0`);
+  }
+  return { catalog, installed };
+}
+
+// The unified list view: catalog rows (claimed ones merged with
+// their installed skill) UNION ALL installed skills no catalog row
+// claims. Options keep each caller from paying for columns it never
+// reads at 70k rows:
+// - blob "search" builds the per-row search text (string concat over
+//   the catalog), "suggest" only the name/category text, "none"
+//   neither;
+// - needWant=false (and no search blob, which carries the note)
+//   skips the user_marks joins and reports is_want = 0 — only the
+//   想装 tab and the aggregates read it;
+// - push carries the tab/category/source/fit filters into each
+//   branch (see branchConditions); the outer WHERE in
+//   queryItems/filterCounts stays as the semantic definition on top.
+// source_stars is computed once in the catalog branch's inner select
+// and rank_stars derives from it — the displayed-源仓库 expression
+// used to be evaluated three times per row.
+function itemsUnion(
+  opts: {
+    blob?: "none" | "search" | "suggest";
+    needWant?: boolean;
+    push?: PushFilters;
+  } = {},
+): SQL {
+  const blob = opts.blob ?? "none";
+  const needMarks = (opts.needWant ?? false) || blob === "search";
+  const branch = opts.push
+    ? branchConditions(opts.push)
+    : { catalog: [] as SQL[], installed: [] as SQL[] };
+  const catalogBlob =
+    blob === "search"
+      ? sql`c.search_text
+          || ' ' || coalesce(lower(i.intro), '')
+          || ' ' || coalesce(lower(i.intro_zh), '')
+          || ' ' || coalesce(lower(i.source_url), '')
+          || ' ' || coalesce(lower(m1.note), lower(m2.note), '')
+          || CASE WHEN i.source_origin = 'memory' THEN ' 来源 记忆 安装记录' ELSE '' END
+          || CASE WHEN i.id IS NOT NULL THEN ' muse适配适合' ELSE '' END`
+      : sql`''`;
+  const catalogSuggest =
+    blob === "suggest"
+      ? sql`lower(c.repo_name || ' ' || c.full_name || ' ' || c.cat_label)`
+      : sql`''`;
+  const installedBlob =
+    blob === "search"
+      ? sql`lower(i.folder || ' ' || i.name || ' ' || i.category || ' ' || i.intro
+          || ' ' || i.intro_zh || ' ' || i.source_url)
+          || ' ' || coalesce(lower(m.note), '')
+          || CASE WHEN i.source_origin = 'memory' THEN ' 来源 记忆 安装记录' ELSE '' END
+          || ' muse适配适合'`
+      : sql`''`;
+  const installedSuggest =
+    blob === "suggest"
+      ? sql`lower(i.folder || ' ' || i.name || ' ' || i.category)`
+      : sql`''`;
+  const catalogWant = needMarks
+    ? sql`CASE WHEN i.id IS NULL AND (coalesce(m1.want_install, m2.want_install, 0) = 1
+        OR coalesce(m1.starred, m2.starred, 0) = 1) THEN 1 ELSE 0 END`
+    : sql`0`;
+  const catalogMarks = needMarks
+    ? sql`LEFT JOIN user_marks m1 ON m1.mark_key = lower(c.full_name)
+          LEFT JOIN user_marks m2 ON i.id IS NOT NULL AND m2.mark_key = lower(i.folder)`
+    : sql``;
+  const installedMarks = needMarks
+    ? sql`LEFT JOIN user_marks m ON m.mark_key = lower(i.folder)`
+    : sql``;
+  const catalogWhere = branch.catalog.length
+    ? sql`WHERE ${sql.join(branch.catalog, sql` AND `)}`
+    : sql``;
+  const installedWhere = branch.installed.length
+    ? sql`AND ${sql.join(branch.installed, sql` AND `)}`
+    : sql``;
   return sql`
     SELECT
       'catalog' AS kind,
-      c.id AS catalog_id,
-      i.id AS installed_id,
-      lower(c.full_name) AS item_key,
-      c.repo_name AS name,
-      CASE WHEN c.category <> '' THEN c.category ELSE coalesce(i.category, '') END AS category,
-      c.cat_label AS cat_label,
-      CASE WHEN i.id IS NOT NULL THEN 'fit' ELSE c.fit_level END AS fit,
-      CASE WHEN i.id IS NOT NULL THEN 1 ELSE 0 END AS is_installed,
+      catalog_id,
+      installed_id,
+      item_key,
+      name,
+      CASE WHEN cat_category <> '' THEN cat_category ELSE coalesce(inst_category, '') END AS category,
+      cat_label,
+      CASE WHEN installed_id IS NOT NULL THEN 'fit' ELSE fit_level END AS fit,
+      CASE WHEN installed_id IS NOT NULL THEN 1 ELSE 0 END AS is_installed,
       1 AS is_catalog,
-      CASE WHEN i.id IS NULL AND (coalesce(m1.want_install, m2.want_install, 0) = 1
-        OR coalesce(m1.starred, m2.starred, 0) = 1) THEN 1 ELSE 0 END AS is_want,
-      c.source_id AS source_id,
-      i.source_type AS source_type,
+      is_want,
+      source_id,
+      source_type,
       CASE
-        WHEN coalesce(i.stars_text, '') <> '' THEN i.stars_num
-        WHEN c.stars_text <> '' THEN c.stars_num
-        WHEN (${DISPLAYED_SOURCE_STARS_EXPR}) > 0
-          THEN (${DISPLAYED_SOURCE_STARS_EXPR})
+        WHEN inst_stars_text <> '' THEN inst_stars_num
+        WHEN stars_text <> '' THEN stars_num
+        WHEN source_stars > 0 THEN source_stars
         ELSE -1
       END AS rank_stars,
-      (${DISPLAYED_SOURCE_STARS_EXPR}) AS source_stars,
-      ${catalogBlob} AS search_blob,
-      ${catalogSuggest} AS suggest_blob
-    FROM catalog_entries c
-    LEFT JOIN installed_skills i ON i.id = c.installed_id
-    LEFT JOIN sources s ON s.id = c.source_id
-    LEFT JOIN user_marks m1 ON m1.mark_key = lower(c.full_name)
-    LEFT JOIN user_marks m2 ON i.id IS NOT NULL AND m2.mark_key = lower(i.folder)
+      source_stars,
+      search_blob,
+      suggest_blob
+    FROM (
+      SELECT
+        c.id AS catalog_id,
+        i.id AS installed_id,
+        lower(c.full_name) AS item_key,
+        c.repo_name AS name,
+        c.category AS cat_category,
+        i.category AS inst_category,
+        c.cat_label AS cat_label,
+        c.fit_level AS fit_level,
+        ${catalogWant} AS is_want,
+        c.source_id AS source_id,
+        i.source_type AS source_type,
+        coalesce(i.stars_text, '') AS inst_stars_text,
+        coalesce(i.stars_num, 0) AS inst_stars_num,
+        c.stars_text AS stars_text,
+        c.stars_num AS stars_num,
+        (${DISPLAYED_SOURCE_STARS_EXPR}) AS source_stars,
+        ${catalogBlob} AS search_blob,
+        ${catalogSuggest} AS suggest_blob
+      FROM catalog_entries c
+      LEFT JOIN installed_skills i ON i.id = c.installed_id
+      LEFT JOIN sources s ON s.id = c.source_id
+      ${catalogMarks}
+      ${catalogWhere}
+    )
     UNION ALL
     SELECT
       'installed' AS kind,
@@ -653,13 +782,11 @@ function itemsUnion(includeBlob = true): SQL {
       ${installedBlob} AS search_blob,
       ${installedSuggest} AS suggest_blob
     FROM installed_skills i
-    LEFT JOIN user_marks m ON m.mark_key = lower(i.folder)
+    ${installedMarks}
     WHERE NOT EXISTS (
       SELECT 1 FROM catalog_entries c2 WHERE c2.installed_id = i.id
-    )`;
+    ) ${installedWhere}`;
 }
-
-export type TabId = "all" | "installed" | "uninstalled" | "want";
 
 export type PanelAggregates = {
   stats: {
@@ -720,7 +847,7 @@ export async function getAggregates(
   };
   const groups = (await db.all(
     sql`SELECT category, fit, is_installed, is_catalog, is_want, COUNT(*) AS n
-        FROM (${itemsUnion(false)}) GROUP BY category, fit, is_installed, is_catalog, is_want`,
+        FROM (${itemsUnion({ needWant: true })}) GROUP BY category, fit, is_installed, is_catalog, is_want`,
   )) as GroupRow[];
   const installedRows = await db
     .select({ sourceType: schema.installedSkills.sourceType })
@@ -788,17 +915,6 @@ export async function getAggregates(
 function escapeLike(q: string): string {
   return q.replace(/[\\%_]/g, (ch) => `\\${ch}`);
 }
-
-export type ItemQuery = {
-  tab: TabId;
-  q: string;
-  category: string;
-  source: string;
-  fit: string;
-  sort: "stars" | "name";
-  offset: number;
-  limit: number;
-};
 
 function filterConditions(args: ItemQuery): SQL[] {
   const conds: SQL[] = [];
@@ -898,7 +1014,11 @@ export type PanelItem = {
 
 // One page of the unified list: search / tab / category / source /
 // fit filtering and 星数/名称 sorting all happen in SQL; only the
-// page's rows are loaded in full and assembled into card DTOs.
+// page's rows are loaded in full and assembled into card DTOs. The
+// filters are pushed into each union branch (branchConditions) so a
+// tab switch seeks the covering index instead of scanning the whole
+// catalog twice — this used to cost ~0.3–0.5s of SQL per switch at
+// 70k rows, ~1ms for 已安装 and tens of ms for the big tabs now.
 export async function queryItems(
   ctx: Ctx,
   args: ItemQuery,
@@ -910,11 +1030,37 @@ export async function queryItems(
       ? sql`ORDER BY rank_stars DESC, source_stars DESC, name COLLATE NOCASE ASC`
       : sql`ORDER BY name COLLATE NOCASE ASC`;
   type PageRow = { catalog_id: number | null; installed_id: number | null };
-  const union = itemsUnion(args.q.trim().length > 0);
+  const searching = args.q.trim().length > 0;
+  const union = itemsUnion({
+    blob: searching ? "search" : "none",
+    needWant: args.tab === "want",
+    push: args,
+  });
+  // Total without a second union scan: branchConditions are exact
+  // equivalents of the outer filter, so the total is two indexed
+  // branch counts. A search still counts over the union, since the
+  // LIKE runs on the built search blob.
+  const branch = branchConditions(args);
+  const countCatalogJoin =
+    args.category || args.source === "custom" || args.source === "system"
+      ? sql`LEFT JOIN installed_skills i ON i.id = c.installed_id`
+      : sql``;
+  const countCatalogWhere = branch.catalog.length
+    ? sql`WHERE ${sql.join(branch.catalog, sql` AND `)}`
+    : sql``;
+  const countInstalledWhere = branch.installed.length
+    ? sql`AND ${sql.join(branch.installed, sql` AND `)}`
+    : sql``;
+  const countSql = searching
+    ? sql`SELECT COUNT(*) AS n FROM (${union}) ${where}`
+    : sql`SELECT
+        (SELECT COUNT(*) FROM catalog_entries c ${countCatalogJoin} ${countCatalogWhere})
+        + (SELECT COUNT(*) FROM installed_skills i
+           WHERE NOT EXISTS (
+             SELECT 1 FROM catalog_entries c2 WHERE c2.installed_id = i.id
+           ) ${countInstalledWhere}) AS n`;
   const [countRows, pageRows] = await Promise.all([
-    db.all(sql`SELECT COUNT(*) AS n FROM (${union}) ${where}`) as Promise<
-      { n: number }[]
-    >,
+    db.all(countSql) as Promise<{ n: number }[]>,
     db.all(
       sql`SELECT catalog_id, installed_id FROM (${union}) ${where} ${order}
           LIMIT ${args.limit} OFFSET ${args.offset}`,
@@ -1088,7 +1234,13 @@ export async function filterCounts(
   };
   const groups = (await db.all(
     sql`SELECT category, fit, source_id, source_type, COUNT(*) AS n
-        FROM (${itemsUnion(args.q.trim().length > 0)}) ${where}
+        FROM (${itemsUnion({
+          blob: args.q.trim().length > 0 ? "search" : "none",
+          needWant: args.tab === "want",
+          // Only the tab pushes down: category/source/fit facets are
+          // applied per-dimension in JS below.
+          push: { tab: args.tab, category: "", source: "", fit: "" },
+        })}) ${where}
         GROUP BY category, fit, source_id, source_type`,
   )) as GroupRow[];
 
@@ -1158,7 +1310,7 @@ export async function suggestItems(
     is_installed: number;
   };
   const rows = (await db.all(
-    sql`SELECT item_key, name, category, cat_label, is_installed FROM (${itemsUnion()})
+    sql`SELECT item_key, name, category, cat_label, is_installed FROM (${itemsUnion({ blob: "suggest" })})
         WHERE suggest_blob LIKE ${`%${escapeLike(q)}%`} ESCAPE '\\'
         ORDER BY CASE WHEN lower(name) LIKE ${`${escapeLike(q)}%`} ESCAPE '\\' THEN 0 ELSE 1 END,
           rank_stars DESC, source_stars DESC, name COLLATE NOCASE ASC

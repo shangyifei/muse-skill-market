@@ -138,7 +138,7 @@ muse-skill-market/
 ├── space/                      # 线上原版源码：安装时大模型逐字节复制并构建 Space（首次需要时间）
 │   ├── client/                 # React 前端（App.tsx / theme.css）
 │   ├── server/src/             # Space 服务端动作（21 个）+ 空种子 seed.ts
-│   ├── drizzle/                # 数据库迁移 0001-0008
+│   ├── drizzle/                # 数据库迁移 0001-0009
 │   ├── CHECKSUMS.sha256        # 逐字节校验清单
 │   └── README.md               # 导入说明
 ├── scripts/

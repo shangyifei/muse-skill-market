@@ -145,7 +145,7 @@ muse-skill-market/
 ├── space/                      # Original production source: on install the model copies it byte for byte and builds the Space (first build takes time)
 │   ├── client/                 # React frontend (App.tsx / theme.css)
 │   ├── server/src/             # Space server actions (21) + empty seed seed.ts
-│   ├── drizzle/                # Database migrations 0001-0008
+│   ├── drizzle/                # Database migrations 0001-0009
 │   ├── CHECKSUMS.sha256        # Byte-for-byte checksum manifest
 │   └── README.md               # Import notes
 ├── scripts/

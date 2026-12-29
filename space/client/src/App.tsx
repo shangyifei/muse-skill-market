@@ -810,6 +810,43 @@ export function App() {
     retry: 12,
     retryDelay: (attempt) => Math.min(1500 + attempt * 500, 5000),
   });
+  // Warm the other tabs' first pages while idle, so switching tabs
+  // renders from cache instead of waiting on the server round trip
+  // (the list query over a 70k catalog is the slow part). Switching
+  // tabs clears the category filter, so the prefetched key carries
+  // category "" to match what a switch will actually request.
+  useEffect(() => {
+    const timer = setTimeout(() => {
+      for (const t of ["all", "installed", "uninstalled", "want"] as Tab[]) {
+        if (t === tab) continue;
+        void queryClient.prefetchQuery({
+          queryKey: [
+            "panel-items",
+            t,
+            deferredSearch.trim(),
+            "",
+            sourceFilter,
+            fitFilter,
+            sort,
+            PAGE,
+          ],
+          queryFn: () =>
+            api.queryItems({
+              tab: t,
+              q: deferredSearch.trim(),
+              category: "",
+              source: sourceFilter,
+              fit: fitFilter,
+              sort,
+              offset: 0,
+              limit: PAGE,
+            }),
+          staleTime: 60_000,
+        });
+      }
+    }, 600);
+    return () => clearTimeout(timer);
+  }, [tab, deferredSearch, sourceFilter, fitFilter, sort, queryClient]);
   const suggestQuery = useQuery({
     queryKey: ["panel-suggest", deferredSearch.trim()],
     queryFn: () => api.suggestItems({ q: deferredSearch.trim() }),
