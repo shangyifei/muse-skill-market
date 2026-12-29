@@ -40,7 +40,9 @@
 
 装上后说一句「打开技能集市」：首次会先构建面板并在交付前同步入库约七万条（需要时间），交付后第一次打开就是全量，手机电脑都能看：
 
-![技能集市面板截图](assets/screenshot.png)
+![技能集市面板截图（电脑端）](assets/screenshot.png)
+
+<img src="assets/screenshot-mobile.png" width="360" alt="技能集市面板截图（移动端）">
 
 > 截图为线上原版面板（已脱敏：不含姓名、账号、已装清单和个人备注；图中的汇总数字是截图时点的示例，每个用户装出来按自己的已装清单和同步时点显示）。
 
@@ -128,7 +130,8 @@ muse-skill-market/
 ├── LICENSE                     # MIT
 ├── icon.webp                   # 预留图标：橙色购物袋装星星与技能卡片（Muse 暂不支持自定义，先保留）
 ├── assets/
-│   └── screenshot.png          # 面板截图（线上原版，已脱敏）
+│   ├── screenshot.png          # 面板截图·电脑端（线上原版，已脱敏）
+│   └── screenshot-mobile.png   # 面板截图·移动端（线上原版，已脱敏）
 ├── space/                      # 线上原版源码：安装时大模型逐字节复制并构建 Space（首次需要时间）
 │   ├── client/                 # React 前端（App.tsx / theme.css）
 │   ├── server/src/             # Space 服务端动作（21 个）+ 空种子 seed.ts
