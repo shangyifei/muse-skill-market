@@ -3114,7 +3114,7 @@ export const Actions = {
   }),
 
   queryItems: defineAction({
-    description: "One page of the unified skill list with server-side search, tab/category/source/fit filtering and star/name sorting; returns the page plus the filtered total.",
+    description: "One page of the unified skill list with server-side search, tab/category/source/fit filtering and star/name sorting; returns the page, the filtered total, and faceted per-tab counts under the current search/category/source/fit filters.",
     request: z.object({
       tab: z.enum(["all", "installed", "uninstalled", "want"]).default("all"),
       q: z.string().max(200).default(""),
@@ -3127,6 +3127,12 @@ export const Actions = {
     }),
     response: z.object({
       total: z.number(),
+      tabCounts: z.object({
+        all: z.number(),
+        installed: z.number(),
+        uninstalled: z.number(),
+        want: z.number(),
+      }),
       items: z.array(itemSchema),
     }),
     async handler(ctx, args) {

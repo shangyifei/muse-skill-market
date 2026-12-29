@@ -254,6 +254,52 @@ function Spinner() {
   return <span aria-hidden className="btn-spinner" />;
 }
 
+// Card-shaped placeholder shown while a tab / filter / search / sort
+// switch loads. Without it keepPreviousData leaves the old list (and
+// the old tab counts) on screen with no sign the tap registered, so
+// switching read as unresponsive and the counts looked wrong.
+const SKELETON_TITLE_WIDTHS = ["w-2/5", "w-3/5", "w-1/3", "w-1/2", "w-2/5", "w-3/5"];
+
+function SkeletonCard({ index }: { index: number }) {
+  const titleWidth =
+    SKELETON_TITLE_WIDTHS[index % SKELETON_TITLE_WIDTHS.length] ?? "w-2/5";
+  return (
+    <li
+      aria-hidden
+      className="relative overflow-hidden rounded-2xl bg-[var(--surface)] py-4 pl-5 pr-4"
+    >
+      <span className="skeleton-block absolute bottom-4 left-0 top-4 w-1 rounded-full" />
+      <div className="flex items-center gap-2">
+        <span className={`skeleton-block h-5 rounded-md ${titleWidth}`} />
+        <span className="skeleton-block ml-auto h-4 w-12 shrink-0 rounded-md" />
+      </div>
+      <div className="mt-2.5 flex gap-2">
+        <span className="skeleton-block h-6 w-16 rounded-full" />
+        <span className="skeleton-block h-6 w-28 rounded-full" />
+        <span className="skeleton-block h-6 w-20 rounded-full" />
+      </div>
+      <span className="skeleton-block mt-3 block h-4 w-full rounded-md" />
+      <span className="skeleton-block mt-2 block h-4 w-3/4 rounded-md" />
+      <div className="mt-3.5 flex gap-2">
+        <span className="skeleton-block h-10 flex-1 rounded-xl" />
+        <span className="skeleton-block h-10 w-24 shrink-0 rounded-xl" />
+      </div>
+    </li>
+  );
+}
+
+function ListSkeleton({ count = 6 }: { count?: number }) {
+  return (
+    <div role="status" aria-label="正在加载列表">
+      <ul aria-hidden className="mt-3 grid grid-cols-1 items-start gap-3 lg:grid-cols-2">
+        {Array.from({ length: count }, (_, i) => (
+          <SkeletonCard key={i} index={i} />
+        ))}
+      </ul>
+    </div>
+  );
+}
+
 // Bottom sheet replacing the native <select> popups, which render as
 // a full-screen system list on phones and clash with the panel.
 function Sheet({
@@ -821,6 +867,14 @@ export function App() {
     () => queryClient.invalidateQueries({ queryKey: ["panel"] }),
     [queryClient],
   );
+  // Source add/sync/remove changes the catalog itself: the shell,
+  // the current page (which carries the faceted tab counts) and the
+  // filter-sheet counts all move together.
+  const invalidateAll = useCallback(() => {
+    queryClient.invalidateQueries({ queryKey: ["panel"] });
+    queryClient.invalidateQueries({ queryKey: ["panel-items"] });
+    queryClient.invalidateQueries({ queryKey: ["filter-counts"] });
+  }, [queryClient]);
   // If the first load drags (big catalog, or a source still
   // importing), say so instead of leaving a silent spinner.
   const [panelSlow, setPanelSlow] = useState(false);
@@ -894,11 +948,42 @@ export function App() {
     retry: 12,
     retryDelay: (attempt) => Math.min(1500 + attempt * 500, 5000),
   });
+  // Switching tab/search/category/source/fit/sort keeps the previous
+  // page as placeholder data — including its faceted tab counts and
+  // 筛出 total, which describe the OLD combo. Until the new page
+  // lands, show skeleton cards and pending counts instead of stale
+  // numbers that look like the filter didn't apply. 显示更多 only
+  // grows `shown` (same combo), so it keeps the list and appends
+  // skeleton cards at the bottom instead.
+  const listCombo = [
+    tab,
+    deferredSearch.trim(),
+    category,
+    sourceFilter,
+    fitFilter,
+    sort,
+  ].join("\u0000");
+  const settledComboRef = useRef<string | null>(null);
+  useEffect(() => {
+    if (!itemsQuery.isPlaceholderData && itemsQuery.data) {
+      settledComboRef.current = listCombo;
+    }
+  }, [itemsQuery.isPlaceholderData, itemsQuery.data, listCombo]);
+  const listSwitching =
+    itemsQuery.isPlaceholderData &&
+    !itemsQuery.error &&
+    settledComboRef.current !== null &&
+    settledComboRef.current !== listCombo;
+  const listLoadingMore =
+    itemsQuery.isPlaceholderData && !itemsQuery.error && !listSwitching;
+  const listLoading = itemsQuery.isPending || listSwitching;
   // Warm the other tabs' first pages while idle, so switching tabs
   // renders from cache instead of waiting on the server round trip
-  // (the list query over a 70k catalog is the slow part). Switching
-  // tabs clears the category filter, so the prefetched key carries
-  // category "" to match what a switch will actually request.
+  // (the list query over a 70k catalog is the slow part). Filters
+  // (search/category/source/fit) all carry across a tab switch —
+  // the tab counts are faceted on them, so the number on a tab is
+  // exactly what switching to it shows — and the prefetched key
+  // carries the same combo a switch will request.
   useEffect(() => {
     const timer = setTimeout(() => {
       for (const t of ["all", "installed", "uninstalled", "want"] as Tab[]) {
@@ -908,7 +993,7 @@ export function App() {
             "panel-items",
             t,
             deferredSearch.trim(),
-            "",
+            category,
             sourceFilter,
             fitFilter,
             sort,
@@ -918,7 +1003,7 @@ export function App() {
             api.queryItems({
               tab: t,
               q: deferredSearch.trim(),
-              category: "",
+              category,
               source: sourceFilter,
               fit: fitFilter,
               sort,
@@ -930,7 +1015,7 @@ export function App() {
       }
     }, 600);
     return () => clearTimeout(timer);
-  }, [tab, deferredSearch, sourceFilter, fitFilter, sort, queryClient]);
+  }, [tab, deferredSearch, category, sourceFilter, fitFilter, sort, queryClient]);
   const suggestQuery = useQuery({
     queryKey: ["panel-suggest", deferredSearch.trim()],
     queryFn: () => api.suggestItems({ q: deferredSearch.trim() }),
@@ -1204,14 +1289,14 @@ export function App() {
       }
     },
     onError: () => setSourceError("添加失败，检查网络后再试。"),
-    onSettled: invalidate,
+    onSettled: invalidateAll,
   });
   const syncSource = useMutation({
     mutationFn: (id: number) => api.syncSource({ id }),
     onSuccess: (r) =>
       setNotice(r.ok ? `同步完成，目录共 ${r.count} 条。` : `同步失败：${r.error ?? ""}`),
     onError: () => setNotice("同步失败，旧目录已保留。"),
-    onSettled: invalidate,
+    onSettled: invalidateAll,
   });
   const removeSource = useMutation({
     mutationFn: (id: number) => api.removeSource({ id }),
@@ -1221,7 +1306,7 @@ export function App() {
     },
     onError: (e) =>
       setNotice(e instanceof Error && e.message ? e.message : "移除失败，再试一次。"),
-    onSettled: invalidate,
+    onSettled: invalidateAll,
   });
   // Default-source bootstrap: fired once on open when the first
   // import is still pending (fresh panel, or a killed post-submit
@@ -1480,7 +1565,9 @@ export function App() {
   const facetLoading = filterCountsQuery.isPending;
   const facetError = filterCountsQuery.isError;
   // Any filter beyond the tab means sheet numbers are narrower than
-  // the tab totals; say so in the sheet so the numbers read right.
+  // the unfiltered totals; say so in the sheet so the numbers read
+  // right. (Tab counts are faceted on the same filters, so they
+  // narrow along with the sheets.)
   const hasNarrowingFilter = !!(
     deferredSearch.trim() ||
     category ||
@@ -1493,9 +1580,21 @@ export function App() {
     </p>
   ) : null;
   const facetStatus = facetLoading ? (
-    <p className="px-4 py-8 text-center text-sm text-[var(--dim)]">
-      正在按当前筛选统计…
-    </p>
+    <div role="status" aria-label="正在按当前筛选统计" className="px-4 py-3">
+      <p className="pb-2 text-center text-sm text-[var(--dim)]">
+        正在按当前筛选统计…
+      </p>
+      <div aria-hidden className="space-y-1">
+        {Array.from({ length: 5 }, (_, i) => (
+          <div key={i} className="flex items-center gap-3 py-2.5">
+            <span
+              className={`skeleton-block h-5 rounded-md ${SKELETON_TITLE_WIDTHS[i % SKELETON_TITLE_WIDTHS.length] ?? "w-2/5"}`}
+            />
+            <span className="skeleton-block ml-auto h-4 w-10 shrink-0 rounded-md" />
+          </div>
+        ))}
+      </div>
+    </div>
   ) : facetError ? (
     <div className="px-4 py-8 text-center text-sm text-[var(--dim)]">
       <p>数量没统计出来。</p>
@@ -1693,6 +1792,22 @@ export function App() {
     }
   }, [syncActive, syncDone, queryClient]);
 
+  // An inventory rescan rewrites the installed list server-side;
+  // the shell poll above sees it finish. Refresh the page (and its
+  // faceted tab counts) then, so 已安装/未安装 move with the shell
+  // overview instead of lagging until the next filter change.
+  const inventoryRunning = panel.data?.meta.inventoryStatus === "running";
+  const wasInventoryRunningRef = useRef(false);
+  useEffect(() => {
+    if (inventoryRunning) {
+      wasInventoryRunningRef.current = true;
+    } else if (wasInventoryRunningRef.current) {
+      wasInventoryRunningRef.current = false;
+      queryClient.invalidateQueries({ queryKey: ["panel-items"] });
+      queryClient.invalidateQueries({ queryKey: ["filter-counts"] });
+    }
+  }, [inventoryRunning, queryClient]);
+
   // Default-source bootstrap: if the first import is still pending
   // when the panel opens (fresh panel before the post-submit run
   // lands, or that run died), kick it off once — the panel is
@@ -1766,6 +1881,31 @@ export function App() {
           want: { ...p.tabs.want, count: Math.max(0, p.tabs.want.count + delta) },
         },
       }));
+      // The visible 想装 tab number is the faceted count carried by
+      // the page query; move it now for every cached page under the
+      // current filter combo (other combos keep their own numbers —
+      // this item may not match their filters). The setMark settle
+      // invalidation lands the exact server counts either way.
+      for (const [key, d] of queryClient.getQueriesData<ItemsData>({
+        queryKey: ["panel-items"],
+      })) {
+        if (!d) continue;
+        if (
+          key[2] !== deferredSearch.trim() ||
+          key[3] !== category ||
+          key[4] !== sourceFilter ||
+          key[5] !== fitFilter
+        ) {
+          continue;
+        }
+        queryClient.setQueryData<ItemsData>(key, {
+          ...d,
+          tabCounts: {
+            ...d.tabCounts,
+            want: Math.max(0, d.tabCounts.want + delta),
+          },
+        });
+      }
       setMarkMutate(
         { key: item.key, wantInstall: !want, starred: false },
         {
@@ -1778,7 +1918,16 @@ export function App() {
         },
       );
     },
-    [setMarkMutate, showToast, patchPanel],
+    [
+      setMarkMutate,
+      showToast,
+      patchPanel,
+      queryClient,
+      deferredSearch,
+      category,
+      sourceFilter,
+      fitFilter,
+    ],
   );
   const onNoteChange = useCallback((key: string, value: string) => {
     setNoteDraft((d) => ({ ...d, [key]: value }));
@@ -1820,14 +1969,21 @@ export function App() {
 
   if (panel.isPending) {
     return (
-      <div className="min-h-screen bg-[var(--bg)] px-4 py-16 text-center text-[var(--dim)]">
+      <div className="min-h-screen bg-[var(--bg)] text-[var(--dim)]">
         <SafeAreaTopScrim backgroundColor="var(--bg)" />
-        正在打开技能目录…
-        {panelSlow && (
-          <p className="mx-auto mt-3 max-w-xs text-sm leading-6">
-            这次加载比平时慢，可能有源正在入库。正在自动重试，入完就会打开，不用退出重进。
+        <main className="mx-auto w-full max-w-3xl px-4 pb-16 pt-10 lg:max-w-6xl lg:px-6">
+          <p role="status" className="text-center">
+            正在打开技能目录…
           </p>
-        )}
+          {panelSlow && (
+            <p className="mx-auto mt-3 max-w-xs text-center text-sm leading-6">
+              这次加载比平时慢，可能有源正在入库。正在自动重试，入完就会打开，不用退出重进。
+            </p>
+          )}
+          <div className="mt-6">
+            <ListSkeleton />
+          </div>
+        </main>
       </div>
     );
   }
@@ -1867,11 +2023,25 @@ export function App() {
     (s) => !s.autoImport && s.entryCount === 0 && !s.lastSyncedAt,
   ).length;
 
+  // Tab counts are faceted on the current search/category/source/
+  // fit filters (carried by the page query, so the current tab's
+  // number always equals 筛出 N 条 and 全部 = 已安装 + 未安装）.
+  // Before the first page lands, the shell's unfiltered totals
+  // stand in.
+  const tabCounts = itemsQuery.data?.tabCounts;
   const tabs: { id: Tab; label: string; count: number }[] = [
-    { id: "all", label: "全部", count: data.tabs.all.count },
-    { id: "installed", label: "已安装", count: data.stats.installed },
-    { id: "uninstalled", label: "未安装", count: data.stats.uninstalled },
-    { id: "want", label: "想装", count: data.stats.want },
+    { id: "all", label: "全部", count: tabCounts?.all ?? data.tabs.all.count },
+    {
+      id: "installed",
+      label: "已安装",
+      count: tabCounts?.installed ?? data.stats.installed,
+    },
+    {
+      id: "uninstalled",
+      label: "未安装",
+      count: tabCounts?.uninstalled ?? data.stats.uninstalled,
+    },
+    { id: "want", label: "想装", count: tabCounts?.want ?? data.stats.want },
   ];
 
   return (
@@ -2433,6 +2603,7 @@ export function App() {
             className="mt-2 grid grid-cols-4 gap-1 rounded-2xl bg-[var(--surface-alt)] p-1 lg:mt-0"
             role="tablist"
             aria-label="状态筛选"
+            aria-busy={listSwitching}
           >
             {tabs.map((t) => (
               <button
@@ -2440,10 +2611,16 @@ export function App() {
                 type="button"
                 role="tab"
                 aria-selected={tab === t.id}
-                aria-label={`${t.label} ${t.count}`}
+                aria-label={
+                  listSwitching ? `${t.label}，数量统计中` : `${t.label} ${t.count}`
+                }
                 onClick={() => {
+                  // Filters carry across tabs (category included):
+                  // the tab counts are faceted on them, so the
+                  // number on the tab is what this switch shows.
+                  // A combo with no rows reads 0 on the tab before
+                  // the tap, and the chips below clear it in one tap.
                   setTab(t.id);
-                  setCategory("");
                   resetList();
                 }}
                 className={`flex h-11 w-full min-w-0 flex-col items-center justify-center gap-0 rounded-xl px-1 text-sm font-medium leading-tight transition-colors ${
@@ -2453,8 +2630,11 @@ export function App() {
                 }`}
               >
                 <span className="truncate">{t.label}</span>
+                {/* While a switch loads, the counts on hand describe
+                    the previous filter combo — show pending dots
+                    rather than numbers the new filter contradicts. */}
                 <span className="mono shrink-0 text-[11px] tabular-nums opacity-75">
-                  {fmtCount(t.count)}
+                  {listSwitching ? "···" : fmtCount(t.count)}
                 </span>
               </button>
             ))}
@@ -2532,7 +2712,14 @@ export function App() {
           {/* Result count + active filters, fully inside the sticky
               block so it is never clipped; one tap clears each/all. */}
           <div className="mt-2 flex flex-wrap items-center gap-2 text-xs text-[var(--dim)]">
-            <span className="tabular-nums">筛出 {fmtCount(total)} 条</span>
+            {listLoading ? (
+              <span role="status" className="flex items-center gap-1.5">
+                <Spinner />
+                正在筛选…
+              </span>
+            ) : (
+              <span className="tabular-nums">筛出 {fmtCount(total)} 条</span>
+            )}
             {search.trim() && (
               <button
                 type="button"
@@ -2608,8 +2795,16 @@ export function App() {
           </div>
         </div>
 
-        {/* List */}
-        <ul className="mt-3 grid grid-cols-1 items-start gap-3 lg:grid-cols-2">
+        {/* List: skeleton cards while a switch (or the first page)
+            loads, so the tap answers immediately instead of leaving
+            the previous combo's cards sitting there. */}
+        {listLoading ? (
+          <ListSkeleton />
+        ) : (
+        <ul
+          aria-busy={listLoadingMore}
+          className="mt-3 grid grid-cols-1 items-start gap-3 lg:grid-cols-2"
+        >
           {visible.map((item) => {
             const cat = item.catalog;
             const catSource = cat ? sourcesById.get(cat.sourceId) : undefined;
@@ -2678,10 +2873,11 @@ export function App() {
             );
           })}
         </ul>
-
-        {itemsQuery.isPending && (
-          <p className="mt-6 text-center text-sm text-[var(--dim)]">正在加载这一页…</p>
         )}
+
+        {/* 显示更多 keeps the loaded cards and grows skeleton cards
+            where the next page will land. */}
+        {listLoadingMore && <ListSkeleton count={2} />}
         {itemsQuery.error && (
           <div className="mt-6 rounded-2xl bg-[var(--surface)] px-4 py-10 text-center">
             <p className="text-sm text-[var(--dim)]">这一页没能加载出来。</p>
@@ -2695,7 +2891,7 @@ export function App() {
           </div>
         )}
 
-        {total === 0 && !itemsQuery.isPending && !itemsQuery.error && (
+        {total === 0 && !listLoading && !itemsQuery.error && (
           <div className="mt-6 rounded-2xl bg-[var(--surface)] px-4 py-10 text-center">
             <p className="text-sm text-[var(--dim)]">
               {tab === "want"
@@ -2724,7 +2920,7 @@ export function App() {
           </div>
         )}
 
-        {total > shown && (
+        {total > shown && !listLoading && (
           <button
             type="button"
             aria-busy={itemsQuery.isPlaceholderData}

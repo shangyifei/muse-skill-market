@@ -164,7 +164,28 @@
   }
 }
 
+/* Skeleton placeholders while a tab / filter / search switch is in
+   flight: card-shaped blocks pulse so the wait reads as "loading
+   the new list", not as the old list ignoring the tap. */
+.skeleton-block {
+  background: var(--surface-alt);
+  animation: skeleton-pulse 1.2s ease-in-out infinite;
+}
+
+@keyframes skeleton-pulse {
+  0%,
+  100% {
+    opacity: 1;
+  }
+  50% {
+    opacity: 0.45;
+  }
+}
+
 @media (prefers-reduced-motion: reduce) {
+  .skeleton-block {
+    animation: none;
+  }
   .btn {
     transition: none;
   }

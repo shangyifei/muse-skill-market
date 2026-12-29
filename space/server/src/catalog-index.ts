@@ -1551,10 +1551,19 @@ export type PanelItem = {
 // tab switch seeks the covering index instead of scanning the whole
 // catalog twice — this used to cost ~0.3–0.5s of SQL per switch at
 // 70k rows, ~1ms for 已安装 and tens of ms for the big tabs now.
+//
+// tabCounts are faceted like the filter sheets: each tab's number
+// reflects the current search/category/source/fit (every filter
+// except the tab itself), so it is exactly how many rows switching
+// to that tab would show, and the current tab's number equals the
+// filtered total. They ride along with the page query so the tab
+// bar and the list can never disagree.
+export type TabCounts = Record<TabId, number>;
+
 export async function queryItems(
   ctx: Ctx,
   args: ItemQuery,
-): Promise<{ total: number; items: PanelItem[] }> {
+): Promise<{ total: number; tabCounts: TabCounts; items: PanelItem[] }> {
   const db = ctx.db<typeof schema>();
   const where = whereClause(filterConditions(args));
   const order =
@@ -1568,11 +1577,14 @@ export async function queryItems(
     needWant: args.tab === "want",
     push: args,
   });
-  // Total without a second union scan: branchConditions are exact
-  // equivalents of the outer filter, so the total is two indexed
-  // branch counts. A search still counts over the union, since the
-  // LIKE runs on the built search blob.
-  const branch = branchConditions(args);
+  // Tab counts without a second union scan: branchConditions are
+  // exact equivalents of the outer filter, so with the tab left out
+  // the four counts are one indexed catalog aggregate (claimed /
+  // unclaimed / marked-unclaimed) plus the unclaimed-installed
+  // count. A search still counts over the union, since the LIKE
+  // runs on the built search blob — grouped by the tab flags, which
+  // replaces the old plain total count at the same cost.
+  const branch = branchConditions({ ...args, tab: "all" });
   const countCatalogJoin =
     args.category || args.source === "custom" || args.source === "system"
       ? sql`LEFT JOIN installed_skills i ON i.id = c.installed_id`
@@ -1583,23 +1595,65 @@ export async function queryItems(
   const countInstalledWhere = branch.installed.length
     ? sql`AND ${sql.join(branch.installed, sql` AND `)}`
     : sql``;
-  const countSql = searching
-    ? sql`SELECT COUNT(*) AS n FROM (${union}) ${where}`
-    : sql`SELECT
-        (SELECT COUNT(*) FROM catalog_entries c ${countCatalogJoin} ${countCatalogWhere})
-        + (SELECT COUNT(*) FROM installed_skills i
-           WHERE NOT EXISTS (
-             SELECT 1 FROM catalog_entries c2 WHERE c2.installed_id = i.id
-           ) ${countInstalledWhere}) AS n`;
-  const [countRows, pageRows] = await Promise.all([
-    db.all(countSql) as Promise<{ n: number }[]>,
+  const countsPromise: Promise<TabCounts> = searching
+    ? (async () => {
+        const groups = (await db.all(
+          sql`SELECT is_installed, is_catalog, is_want, COUNT(*) AS n
+              FROM (${itemsUnion({
+                blob: "search",
+                needWant: true,
+                push: { ...args, tab: "all" },
+              })})
+              ${whereClause(filterConditions({ ...args, tab: "all" }))}
+              GROUP BY is_installed, is_catalog, is_want`,
+        )) as { is_installed: number; is_catalog: number; is_want: number; n: number }[];
+        const counts: TabCounts = { all: 0, installed: 0, uninstalled: 0, want: 0 };
+        for (const g of groups) {
+          counts.all += g.n;
+          if (g.is_installed === 1) counts.installed += g.n;
+          if (g.is_catalog === 1 && g.is_installed === 0) counts.uninstalled += g.n;
+          if (g.is_want === 1) counts.want += g.n;
+        }
+        return counts;
+      })()
+    : (async () => {
+        const rows = (await db.all(
+          sql`SELECT claimed, unclaimed, want,
+              (SELECT COUNT(*) FROM installed_skills i
+                 WHERE NOT EXISTS (
+                   SELECT 1 FROM catalog_entries c2 WHERE c2.installed_id = i.id
+                 ) ${countInstalledWhere}) AS unclaimed_installed
+              FROM (
+                SELECT coalesce(SUM(c.installed_id IS NOT NULL), 0) AS claimed,
+                       coalesce(SUM(c.installed_id IS NULL), 0) AS unclaimed,
+                       coalesce(SUM(c.installed_id IS NULL AND lower(c.full_name) IN
+                         (SELECT mark_key FROM user_marks
+                           WHERE want_install = 1 OR starred = 1)), 0) AS want
+                FROM catalog_entries c ${countCatalogJoin} ${countCatalogWhere}
+              )`,
+        )) as {
+          claimed: number;
+          unclaimed: number;
+          want: number;
+          unclaimed_installed: number;
+        }[];
+        const r = rows[0] ?? { claimed: 0, unclaimed: 0, want: 0, unclaimed_installed: 0 };
+        return {
+          all: r.claimed + r.unclaimed + r.unclaimed_installed,
+          installed: r.claimed + r.unclaimed_installed,
+          uninstalled: r.unclaimed,
+          want: r.want,
+        };
+      })();
+  const [tabCounts, pageRows] = await Promise.all([
+    countsPromise,
     db.all(
       sql`SELECT catalog_id, installed_id FROM (${union}) ${where} ${order}
           LIMIT ${args.limit} OFFSET ${args.offset}`,
     ) as Promise<PageRow[]>,
   ]);
-  const total = countRows[0]?.n ?? 0;
-  if (!pageRows.length) return { total, items: [] };
+  const total = tabCounts[args.tab];
+  if (!pageRows.length) return { total, tabCounts, items: [] };
 
   const catalogIds = pageRows
     .map((r) => r.catalog_id)
@@ -1763,7 +1817,7 @@ export async function queryItems(
       alsoIn: cat ? (alsoInByKey.get(key) ?? []) : [],
     });
   }
-  return { total, items };
+  return { total, tabCounts, items };
 }
 
 export type FilterCounts = {
