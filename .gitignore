@@ -1,0 +1,6 @@
+catalog.json
+catalog.md
+.cache/
+__pycache__/
+*.pyc
+.DS_Store

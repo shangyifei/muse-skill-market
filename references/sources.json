@@ -1,0 +1,38 @@
+[
+  {
+    "id": "awesome-claude-video-skills",
+    "name": "Awesome Claude Video Skills",
+    "repo": "zhuyansen/awesome-claude-video-skills",
+    "type": "readme",
+    "url": "https://raw.githubusercontent.com/zhuyansen/awesome-claude-video-skills/main/README.zh-CN.md"
+  },
+  {
+    "id": "awesome-muse-skills",
+    "name": "Awesome Muse Skills",
+    "repo": "aicodedecode/awesome-muse-skills",
+    "type": "csv",
+    "url": "https://raw.githubusercontent.com/aicodedecode/awesome-muse-skills/main/catalog.csv"
+  },
+  {
+    "id": "agentic-awesome-skills",
+    "name": "Agentic Awesome Skills",
+    "repo": "sickn33/agentic-awesome-skills",
+    "type": "json",
+    "url": "https://raw.githubusercontent.com/sickn33/agentic-awesome-skills/main/skills_index.json"
+  },
+  {
+    "id": "composio-awesome-claude-skills",
+    "name": "Composio Awesome Claude Skills",
+    "repo": "ComposioHQ/awesome-claude-skills",
+    "type": "readme",
+    "url": "https://raw.githubusercontent.com/ComposioHQ/awesome-claude-skills/master/README.md"
+  },
+  {
+    "id": "agent-skills-hub-public-index",
+    "name": "Agent Skills Hub（公开索引 · ≥5星）",
+    "repo": "zhuyansen/agent-skills-hub",
+    "type": "hub-index",
+    "url": "",
+    "note": "只收录官方公开索引（≥5星，约6.18万条）；全量目录在其站点数据库，NOTICE不授权转载，不抓取全量。面板服务端按官方公开索引渠道异步分块入库。"
+  }
+]

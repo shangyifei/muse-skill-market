@@ -1,0 +1,130 @@
+# 技能集市（muse-skill-market）
+
+给 Muse 装了上百个 Skill，又想看看全网还有什么能装？这个技能把**已安装**和**未安装**放在同一张面板上：装了什么、没装什么、哪些适合 Muse、哪些想装，一目了然。
+
+**渐进式安装，先看页面再补全目录**：首次打开秒级出面板和已装+缓存目录，五个目录源并行拉取在后台逐源上架，不用对着空白页等七万条拉完。
+
+## 它能做什么
+
+- 📦 **已装盘点**：只读扫描系统与自定义技能目录，解析每个 SKILL.md，已装未装分开
+- 🌐 **五源收录**：整表收录五个公开目录源（含 Composio 清单与 agent-skills-hub 公开索引），七万条量级，服务端分页不卡；可贴 GitHub 链接添加新源
+- 🚦 **Muse 适配标记**：适合（绿）/ 谨慎（黄）/ 不适合（红），按有没有说明书、云端能不能跑、许可能不能商用、安全评级初筛，点开看判定依据
+- 🔎 **搜索筛选**：名字/用途/分类搜索带联想，分类/来源/适配/星数筛选，全部/已安装/未安装/想装四页签，分类和徽标全中文
+- ⭐ **想装清单**：未装的标记想装、写备注，一键复制安装请求发给 Muse；已装的复制调用示例
+- 🔄 **持续更新**：重新盘点 + 同步源，想装和备注不被冲掉；增量更新不卡顿
+- ⚡ **渐进式安装**：先出页面和部分目录，再后台补全；五源并行拉取 + 本地缓存 + ETag 条件请求，首次打开秒级可见，之后打开基本零等待
+
+## 渐进式流程（为什么快）
+
+```
+打开技能集市
+  └─ 第一阶段（秒级，零网络）：扫已装 + 读本地缓存 → 立刻出面板
+       已装清单和上次缓存的目录先上架，顶部显示「目录同步中 x/5 源」
+  └─ 第二阶段（后台）：五源并行拉取（gzip + ETag，没变只回 304）
+       总进度条 + 每源进度条/百分比实时显示，哪个源拉完多少条一眼可见
+       哪个源先回来哪个先合并上架，不重置搜索/滚动/想装标记
+  └─ 完成：撤掉同步提示，报最终已装/目录/未装/适配分布
+```
+
+- 缓存每源一份，默认 `~/.cache/muse-skill-market/`，24 小时内新鲜缓存直接用、不发请求；过期先展示旧数据再后台刷新。
+- 某个源拉取失败时保留它的缓存旧数据并标明失败，不会把目录误报成空。
+
+## 面板长什么样
+
+装上后说一句「打开技能集市」，Muse 先出面板再后台补全目录，手机电脑都能看：
+
+- 顶部概览：已安装、目录收录、未安装、想装、未装适配分布
+- 每张卡：skill 名、星数、已装/未装、中文分类、适配标记、安全评级、中文简介
+- 详情抽屉：干什么的、判定依据、星数/安全/许可、源链接、安装按钮、备注
+
+## 默认源
+
+| 源 | 收录方式 |
+|---|---|
+| [zhuyansen/awesome-claude-video-skills](https://github.com/zhuyansen/awesome-claude-video-skills) | README 中文版整表解析，带星数与安全评级 |
+| [aicodedecode/awesome-muse-skills](https://github.com/aicodedecode/awesome-muse-skills) | 解析 `catalog.csv` 整表收录 |
+| [sickn33/agentic-awesome-skills](https://github.com/sickn33/agentic-awesome-skills) | 解析 `skills_index.json` 整表收录，带风险评级 |
+| [ComposioHQ/awesome-claude-skills](https://github.com/ComposioHQ/awesome-claude-skills) | README 清单解析收录 |
+| [zhuyansen/agent-skills-hub](https://github.com/zhuyansen/agent-skills-hub) | 官方公开索引 ≥5 星约 6.18 万条（全量不授权转载，不抓取） |
+
+添加新源：面板源管理里贴 GitHub 仓库链接。带 `catalog.csv` 或 `skills_index.json` 的清单仓库整表收录，普通清单解析 README，单个 skill 仓库收录自身。
+
+## 五源与大目录（服务端分页）
+
+默认五源：awesome-claude-video-skills、awesome-muse-skills、agentic-awesome-skills、ComposioHQ/awesome-claude-skills、zhuyansen/agent-skills-hub 公开索引。目录七万量级，**查询全走服务端**：搜索/筛选/排序/分页在服务端 SQL 完成，前端只拉当前页（60 条）；分类/适配/页签计数服务端预聚合缓存；源数据、中文翻译、星数都缓存服务端，过期后台刷新。源再大前端负载不变。
+
+- **agent-skills-hub 只收官方公开索引（≥5 星，约 6.18 万条）**，含星数/分类/安全评级/中文搜索词；其全量目录（约 26.7 万）在站点数据库，NOTICE 声明不授权转载，本项目不抓取全量，源名标注「公开索引 · ≥5星」。
+- **异步入库带进度**：加源/同步时分块入库，哪个源先入完哪个先上架，已入库条目和目录计数随进度实时显示；顶部总进度条 + 每源进度（已入/总数），入库期间面板走只读快路径（缓存计数 + 实时数量），不被入库堵死，加载失败自动重试并提示可能正在入库。
+
+## 已安装星数与来源回填
+
+本地盘点的已装 skill 也显示 GitHub 星数，按顺序解析：已记录的来源链接 → 目录同名条目 → GitHub 同名仓库搜索（只认唯一同名或星数碾压其他同名的，认不准不硬猜）。住在合集仓库子目录里的标「源仓库 ★」并写来历与查询时间；系统自带不显示星数；星数优先排序按卡片显示数字排（已装源仓库星数计入，未装子目录源仓库星数不计入，防合集霸榜）。
+
+- **记忆来源回填**：GitHub 查不到来源时，从 Muse 记忆/安装记录里找有证据的来源批量回填（脚本 `--memory-sources mapping.json`，`{skill名: owner/repo}`），详情标「来源：记忆/安装记录」；只填空缺，不覆盖手填来源，重新盘点不冲掉；无证据的不填、不猜。
+- **查不到可跳 GitHub 搜**：卡片显示「星数查不到 · 去搜 ↗」，详情有「去 GitHub 搜同名仓库 ↗」（按名字搜、星数高排前）；搜到真仓库把链接贴回详情「存来源」立刻显示星数，匹配错了也能改。
+
+## 安全原则
+
+- 全程只读盘点，不修改、不移动、不删除原有技能文件
+- 不擅自安装：想装只是清单，安装前先审计代码/许可/费用，经你确认才装
+- 适配标记是初筛不是实测，判定依据写在详情里，装前仍要审计
+- 星数/许可/评级以源数据为准，没有就留空，绝不编造
+- 不展示密码、Token、API Key，只标注是否需要 Key / 付费
+
+## 安装
+
+把本仓库克隆到 Muse 自定义技能目录：
+
+```bash
+git clone https://github.com/shangyifei/muse-skill-market ~/workspace/custom-skills/muse-skill-market
+```
+
+或用 skills CLI：
+
+```bash
+npx skills add shangyifei/muse-skill-market
+```
+
+## 使用
+
+对 Muse 说：
+
+- 「打开技能集市」——先秒级出面板和已装/缓存目录，五源并行拉取后台补全
+- 「看看有什么 skill 能装」——按适配标记和用途推荐
+- 「把这个源加上：<GitHub 链接>」——添加新源整表收录
+- 「刷新面板」——重新盘点 + 同步源，对比变化
+
+也可以单独跑盘点脚本（零第三方依赖，只用 Python 标准库）：
+
+```bash
+python3 scripts/inventory.py              # 渐进式全流程：先写已装+缓存，再五源并行补全
+python3 scripts/inventory.py --fast       # 只出第一阶段（已装+缓存），零网络秒级返回
+python3 scripts/inventory.py --refresh    # 忽略缓存新鲜度，强制并行刷新五源
+python3 scripts/inventory.py --no-fetch   # 只盘点已安装，不拉源
+```
+
+脚本 stdout 每行输出一个进度 JSON 事件（`initial` → `source_progress` 逐源百分比 → `source_done` 每源条数 → `complete`，含总进度 `progress_percent`），`catalog.json` 的 `summary.complete` 标明目录是否补全完毕。
+
+## 目录结构
+
+```
+muse-skill-market/
+├── SKILL.md                    # 技能说明书（触发词、工作流程、铁律）
+├── README.md
+├── LICENSE                     # MIT
+├── scripts/
+│   └── inventory.py            # 渐进式盘点：已装+缓存先行，五源并行补全，零依赖
+└── references/
+    ├── sources.json            # 默认五源
+    ├── category-zh.json        # 分类中文映射
+    ├── fit-rules.md            # 适配标记判定规则
+    └── panel-spec.md           # 面板生成规格（手机/电脑）
+```
+
+## 隐私
+
+本仓库不含任何个人数据：没有已安装清单、没有收藏备注、没有账号信息。你的想装和备注只存在你自己的 Muse 面板里。
+
+## 许可
+
+MIT。目录数据来自各源仓库，版权归原作者；本项目只做收录与标记，安装任何 skill 前请自行核对原仓库许可。
