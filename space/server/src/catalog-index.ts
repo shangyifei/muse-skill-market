@@ -548,26 +548,21 @@ export async function ensureCatalogIndex(
 // ---------- Unified item view (catalog ∪ unclaimed installed) ----------
 
 // 星数优先 ranks by the star number the card displays, so the
-// visible order matches the visible numbers: an installed skill
-// ranks by its displayed stars whether they are its own repo's, its
-// resolved source collection's （源仓库）, or the catalog source
-// repo's shown as a fallback before its own lookup lands — a ★ 0
-// card must never sit above a 源仓库 ★ 55.9k one. The one exception
-// is an uninstalled subdirectory catalog entry: thousands of entries
-// share one collection repo, so counting its stars would flood the
-// top of 未安装/全部； those rank below every card with a star count
-// of its own (even ★ 0), ordered among themselves by the 源仓库
-// stars the card displays. That ordering must cover BOTH kinds of
-// subdirectory entry uniformly: one inside the list source's own
-// repo (displays the source repo's stars) and one a list links into
-// another repo (Composio's README links sanjay3290/ai-skills/tree/…
-// /imagen; that parent repo's stars are fetched onto the entry
-// itself and also display labeled 源仓库）. Counting the second
-// kind's entry stars as rank while the first kind ranked -1 put
-// 源仓库 ★ 473 (imagen) above 源仓库 ★ 82.4k (canvas-design) in the
-// same filtered list — the visible numbers ran backwards. Unknown/
-// unchecked stars rank last (-1); a catalog starsNum of 0 only
-// counts once starsText shows it was actually looked up.
+// visible order always matches the visible numbers, top to bottom:
+// an installed skill by its resolved stars (own repo, or its source
+// collection labeled 源仓库）, a standalone catalog repo by its own
+// stars, and a subdirectory entry by the 源仓库 stars its card
+// shows — whether that is the list source's own repo or a cross-repo
+// parent whose stars were fetched onto the entry (Composio's README
+// links sanjay3290/ai-skills/tree/…/imagen). An earlier anti-flood
+// tier ranked uninstalled subdirectory entries below every card with
+// a count of its own, so a fresh account's 适合 list opened with an
+// installed ★ 0 above 源仓库 ★ 82.5k cards — the user read that as
+// broken sorting, correctly: whatever the rationale, numbers on
+// screen must descend. The 源仓库 label is what distinguishes a
+// collection's stars from a skill's own. Unknown/unchecked stars
+// rank last (-1); a catalog starsNum of 0 only counts once starsText
+// shows it was actually looked up.
 // Encoded as the rank_stars / source_stars expressions below.
 const SOURCE_STARS_EXPR = sql`CASE WHEN instr(c.url, '/tree/') > 0
   AND substr(lower(c.url), 1, 19 + length(s.owner_repo)) = 'https://github.com/' || lower(s.owner_repo)
@@ -625,10 +620,8 @@ function itemsUnion(includeBlob = true): SQL {
       i.source_type AS source_type,
       CASE
         WHEN coalesce(i.stars_text, '') <> '' THEN i.stars_num
-        WHEN c.stars_text <> ''
-          AND (i.id IS NOT NULL OR instr(c.url, '/tree/') = 0)
-          THEN c.stars_num
-        WHEN i.id IS NOT NULL AND (${DISPLAYED_SOURCE_STARS_EXPR}) > 0
+        WHEN c.stars_text <> '' THEN c.stars_num
+        WHEN (${DISPLAYED_SOURCE_STARS_EXPR}) > 0
           THEN (${DISPLAYED_SOURCE_STARS_EXPR})
         ELSE -1
       END AS rank_stars,

@@ -829,10 +829,22 @@ async function storeCatalog(
   // progressively (rows are queryable as they arrive) and the panel
   // progress bar advances instead of one long silent write.
   await onProgress?.("入库", 0, entries.length);
+  const freshCheckedAfter = Date.now() - 7 * 24 * 60 * 60_000;
   for (let i = 0; i < entries.length; i += 250) {
     const chunk = entries.slice(i, i + 250).map((e) => {
       const old = priorByName.get(e.fullName.toLowerCase());
-      const keepOldStars = !e.starsText && !!old?.starsText;
+      // A star count fetched from GitHub within the week beats the
+      // source list's snapshot (the hub index / README table can lag
+      // GitHub by days, and overwriting a fresh lookup with it made
+      // the same skill show different numbers on different
+      // accounts). An older checked value yields to the fresh
+      // snapshot, and its checked-at resets so the snapshot refreshes
+      // on view instead of masquerading as checked at that time.
+      const keepOldStars =
+        !!old?.starsText &&
+        (!e.starsText ||
+          (old.starsCheckedAt !== null &&
+            old.starsCheckedAt.getTime() > freshCheckedAfter));
       const descriptionZh = zhByText.get(e.description) ?? "";
       const { searchExtra: _searchExtra, skipBacklogTranslate: _skip, ...row } = e;
       return {
@@ -840,7 +852,11 @@ async function storeCatalog(
         ...row,
         starsText: keepOldStars ? (old?.starsText ?? "") : e.starsText,
         starsNum: keepOldStars ? (old?.starsNum ?? 0) : e.starsNum,
-        starsCheckedAt: old?.starsCheckedAt ?? null,
+        starsCheckedAt: keepOldStars
+          ? (old?.starsCheckedAt ?? null)
+          : e.starsText
+            ? null
+            : (old?.starsCheckedAt ?? null),
         descriptionZh,
         // Precomputed query index (fit / category label / search
         // blob) so search-filter-sort-paginate runs in SQL.
@@ -918,9 +934,9 @@ async function syncSourceById(
 // the source repo — GitHub stars belong to a repo, not a directory.
 // So for the rows actually on screen: a standalone-repo entry gets
 // its own repo's stars fetched; a subdirectory entry gets its source
-// repo's stars (one call per source), displayed labeled 源仓库 and
-// never counted into the entry's own starsNum, so 星数优先 sorting
-// is not flooded by one big source repo.
+// repo's stars (one call per source), displayed labeled 源仓库.
+// 星数优先 ranks by the displayed number either way (see
+// catalog-index.ts), so the order on screen matches the numbers.
 
 type RepoStars =
   | { status: "ok"; stars: number }
@@ -1136,8 +1152,8 @@ async function resolveInstalledStars(
         owner: fromSource.owner,
         repo: fromSource.repo,
         // A subdirectory link, or a repo whose name is not the
-        // skill's folder (collection repo like owner/collection
-        // holding one skill, or a renamed repo): the stars
+        // skill's folder (collection repo like renky1025/agent-skills
+        // holding black-humor-writing, or a renamed repo): the stars
         // are the source repo's, labeled 源仓库 — never the skill's
         // own in sorting.
         kind:
@@ -2558,8 +2574,8 @@ export const Actions = {
       // No owner guard, deliberately: the lookup only fetches public
       // star counts for repos already in the catalog (URLs come from
       // stored rows, never from the caller), each standalone repo is
-      // checked once, refreshed after 7 days (查不到 after 30), each
-      // source repo once a day, and a
+      // refreshed after 7 days (查不到 after 30), each source repo
+      // once a day, one call covers at most 24 repos, and a
       // rate-limit response stops the batch — so a guest viewing a
       // shared panel can only fill in the same bounded cache the
       // owner would, and the shared view shows stars too.
@@ -2578,7 +2594,10 @@ export const Actions = {
       const staleKnown = Date.now() - 7 * 24 * 60 * 60_000;
       const staleMissing = Date.now() - 30 * 24 * 60 * 60_000;
       const sourceJobs = new Map<number, { owner: string; repo: string }>();
-      const repoJobs = new Map<string, { owner: string; repo: string; ids: number[] }>();
+      const repoJobs = new Map<
+        string,
+        { owner: string; repo: string; ids: number[]; starsNum: number; needsLookup: boolean }
+      >();
       for (const entry of entries) {
         const parsed = parseEntryUrl(entry.url);
         if (!parsed) continue;
@@ -2599,21 +2618,29 @@ export const Actions = {
           // Standalone repos, plus subdirectory entries in a
           // different repo than the list source (their parent repo's
           // stars land on the entry and display labeled 源仓库）.
-          // Unchecked rows with list-provided stars keep the cached
-          // list value (refreshed by source sync); fetching them on
-          // view would update the displayed number without resorting
-          // and burn the GitHub quota a page at a time. Only rows we
-          // actually checked expire: known stars after 7 days,
-          // 查不到 after 30.
-          (!entry.starsText && !entry.starsCheckedAt) ||
-          (entry.starsCheckedAt !== null &&
-            (entry.starsText
-              ? entry.starsCheckedAt.getTime() < staleKnown
-              : entry.starsCheckedAt.getTime() < staleMissing))
+          // Rows never checked against GitHub refresh on view —
+          // including ones carrying list-provided snapshot stars
+          // (hub index / README table): those numbers are as old as
+          // the list, and on a fresh account they were the only
+          // numbers shown and disagreed with GitHub. Checked rows
+          // expire: known stars after 7 days, 查不到 after 30. The
+          // client resorts the page when updates land.
+          !entry.starsCheckedAt ||
+          (entry.starsText
+            ? entry.starsCheckedAt.getTime() < staleKnown
+            : entry.starsCheckedAt.getTime() < staleMissing)
         ) {
           const key = `${parsed.owner}/${parsed.repo}`.toLowerCase();
-          const job = repoJobs.get(key) ?? { owner: parsed.owner, repo: parsed.repo, ids: [] };
+          const job = repoJobs.get(key) ?? {
+            owner: parsed.owner,
+            repo: parsed.repo,
+            ids: [],
+            starsNum: 0,
+            needsLookup: false,
+          };
           job.ids.push(entry.id);
+          job.starsNum = Math.max(job.starsNum, entry.starsNum);
+          if (!entry.starsText) job.needsLookup = true;
           repoJobs.set(key, job);
         }
       }
@@ -2655,8 +2682,17 @@ export const Actions = {
       }
       // Standalone repos, a few at a time; stop starting new lookups
       // once GitHub rate-limits us and leave those rows unchecked so
-      // a later view retries them.
-      const jobs = [...repoJobs.values()].slice(0, 60);
+      // a later view retries them. Capped at 24 repos per call (the
+      // unauthenticated quota is 60/hr): rows with no number at all
+      // first, then the highest snapshot stars, so the top of the
+      // page the user is looking at is what gets verified; the rest
+      // keep their snapshot until a later view.
+      const jobs = [...repoJobs.values()]
+        .sort(
+          (a, b) =>
+            Number(b.needsLookup) - Number(a.needsLookup) || b.starsNum - a.starsNum,
+        )
+        .slice(0, 24);
       let next = 0;
       const workers = Array.from({ length: Math.min(5, jobs.length) }, async () => {
         while (next < jobs.length && !rateLimited) {

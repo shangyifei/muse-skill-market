@@ -515,6 +515,12 @@ const SkillCard = memo(function SkillCard({
               {formatTime(cat.starsCheckedAt)} 查）。
             </p>
           )}
+          {cat && !isSubdir && !cat.starsCheckedAt && cat.starsText && !item.installed?.starsText && (
+            <p>
+              星数 ★ {cat.starsNum.toLocaleString()}{" "}
+              来自收录源的目录快照，可能和 GitHub 当前值有出入；查看时会核对更新。
+            </p>
+          )}
           {cat && !isSubdir && cat.starsCheckedAt && !cat.starsText && !item.installed?.starsText && (
             <p>
               GitHub 上查不到这个仓库的星数（可能已改名或删除）。{" "}
@@ -1373,16 +1379,23 @@ export function App() {
     for (const item of visible) {
       const cat = item.catalog;
       if (!cat || attemptedStarIds.has(cat.id)) continue;
+      // The card displays the installed skill's resolved stars, so
+      // the catalog row's number is not on screen; don't spend quota
+      // refreshing it.
+      if (item.installed?.starsText) continue;
       const source = data.sources.find((s) => s.id === cat.sourceId);
       const checkedAt = cat.starsCheckedAt
         ? new Date(cat.starsCheckedAt).getTime()
         : null;
+      // Never-checked rows refresh on view even when they carry
+      // list-provided snapshot stars (hub index / README table):
+      // those lag GitHub and read as wrong numbers on a fresh
+      // account. Checked rows expire after 7 days （查不到 30).
       const needs = isSameSourceSubdir(cat, source)
         ? !source?.starsCheckedAt ||
           new Date(source.starsCheckedAt).getTime() < staleBefore
-        : (!cat.starsText && checkedAt === null) ||
-          (checkedAt !== null &&
-            (cat.starsText ? checkedAt < staleKnown : checkedAt < staleMissing));
+        : checkedAt === null ||
+          (cat.starsText ? checkedAt < staleKnown : checkedAt < staleMissing);
       if (needs) catalogIds.push(cat.id);
     }
     if (!catalogIds.length) return;
@@ -2477,7 +2490,7 @@ export function App() {
             <div className="divide-y divide-[var(--border)]/60">
               <SheetOption
                 label="星数优先"
-                sub="独立仓库按自身星数从高到低；未装的子目录 skill 排在独立仓库之后，彼此按卡片显示的源仓库星数排（同一个合集几千个共用一个星数，计入会霸榜），已装的按显示星数计入"
+                sub="按卡片显示的星数从高到低，源仓库星数也算"
                 selected={sort === "stars"}
                 onSelect={() => {
                   setSort("stars");
