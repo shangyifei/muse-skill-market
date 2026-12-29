@@ -487,8 +487,8 @@ const SkillCard = memo(function SkillCard({
               </p>
               <p className="mt-1">
                 {item.catalog.safety === "SAFE"
-                  ? "收录源给出的评级为安全。面板只转述源的评级，没有逐项审查理由；安装时 Muse 仍会先审计再装。"
-                  : "收录源对这个 skill 给了谨慎/风险评级，面板没有更细的逐项理由。安装前让 Muse 先审计脚本与外联，确认后再装。"}
+                  ? "收录源给出的评级为安全。集市只转述源的评级，没有逐项审查理由；安装时 Muse 仍会先审计再装。"
+                  : "收录源对这个 skill 给了谨慎/风险评级，集市没有更细的逐项理由。安装前让 Muse 先审计脚本与外联，确认后再装。"}
               </p>
               {item.catalog.safetyUrl && (
                 <a
@@ -1672,7 +1672,7 @@ export function App() {
     async (item: Item) => {
       const text = item.installed
         ? item.installed.callExample
-        : `帮我装这个 skill：${item.url}（${item.fullName}${item.catalog?.starsText ? `，${item.catalog.starsText} 星` : ""}${item.catalog?.safety ? `，评级 ${safetyLabel(item.catalog.safety)}` : ""}，面板 Muse 适配初筛：${FIT_LABEL[item.fit]}）。只装文本、先审计再装，装完报数。`;
+        : `帮我装这个 skill：${item.url}（${item.fullName}${item.catalog?.starsText ? `，${item.catalog.starsText} 星` : ""}${item.catalog?.safety ? `，评级 ${safetyLabel(item.catalog.safety)}` : ""}，集市 Muse 适配初筛：${FIT_LABEL[item.fit]}）。只装文本、先审计再装，装完报数。`;
       const ok = await copyText(text);
       if (ok) {
         setCopiedKey(item.key);
@@ -1993,7 +1993,7 @@ export function App() {
               skill 被多个源收录时，列表里只显示一张卡（优先官方/精选源，
               详情里标注另被哪些源收录）；按单个源筛选时能看该源的全表。
               同步只拉目录信息，不会安装任何东西。默认只自动入库三个源：
-              本地源「X热门Skill」（X 热门/清单帖整理的清单，内嵌在面板里，
+              本地源「X热门Skill」（X 热门/清单帖整理的清单，内嵌在集市里，
               同步即按内嵌清单重新入库，不联网拉取）、awesome-muse-skills
               和 awesome-claude-video-skills；其他默认源只列在这里，
               点「同步」才入库，入库后每日刷新会跟着更新。
@@ -2566,7 +2566,7 @@ export function App() {
               <>
                 <h2 className="text-base font-semibold">功能重叠候选</h2>
                 <p className="mt-1 text-xs text-[var(--dim)]">
-                  同主题装了多个，留哪个你说了算，面板不会自动清理。
+                  同主题装了多个，留哪个你说了算，集市不会自动清理。
                 </p>
                 <ul className="mt-3 grid grid-cols-1 items-start gap-3 lg:grid-cols-2">
                   {overlapGroups.map((g) => (

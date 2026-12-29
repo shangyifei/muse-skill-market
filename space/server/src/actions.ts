@@ -170,7 +170,7 @@ const OPTIONAL_DEFAULT_URLS = new Set(
 // cannot determine (collection subdirectories, renamed repos), but
 // whose provenance the user's memory / install records / the skill's
 // own files do record — gathered 2026-12-29 at the user's request
-// （面板盘点：GitHub 查不到就从记忆查来源）. ensureMemorySources fills
+// （集市盘点：GitHub 查不到就从记忆查来源）. ensureMemorySources fills
 // these into source_url only where it is still empty, labeled
 // source_origin "memory"; a link the user already filled is never
 // overwritten, and the remaining installed skills had no evidence,
@@ -206,7 +206,7 @@ function guardOwner(ctx: Ctx) {
   // the post-submit seed all arrive as local viewers with isOwner true;
   // share-link guests and signed-out callers do not.
   if (ctx.viewer?.isOwner !== true) {
-    throw new Error("只有面板主人可以修改这里的数据。");
+    throw new Error("只有主人可以修改这里的数据。");
   }
 }
 
@@ -2641,11 +2641,11 @@ async function spawnInventory(ctx: Ctx): Promise<boolean> {
   await setMeta(ctx, "inventory_requested_at", new Date().toISOString());
   const result = await ctx.agent.spawnTask(
     [
-      "任务：只读重新盘点用户已安装的 Muse skills，并把结果存回 Skills管理面板（artifact slug: skillsguan-li-mian-ban）。",
+      "任务：只读重新盘点用户已安装的 Muse skills，并把结果存回技能集市（artifact slug: skillsguan-li-mian-ban）。",
       "步骤：",
       "1. 运行 `python3 ~/workspace/custom-skills/muse-skill-manager/scripts/inventory.py --json /tmp/skill-panel-inventory.json`（只读扫描 /opt/muse/skills 与 ~/workspace/custom-skills，不要修改、移动或删除任何技能文件）。",
-      "2. 读取生成的 JSON，把 skills 数组逐条映射为 saveInventory 的 skills 参数：name、folder、source_type、category、intro（截断到 400 字）、intro_zh（截断到 400 字）、source_url、source_origin、health、health_reasons、skill_md_bytes、has_scripts、has_references、has_templates、mentions_key_or_payment、call_example；同时传 overlap_candidates（summary.overlap_candidates）、extras（summary.extras）、generated_at（summary.generated_at）。source_url 为空的自定义 skill，再读它自己的 SKILL.md：若里面有 github.com/<owner>/<repo> 链接且 repo 名与 folder 相同（或链接是 .../tree/<分支>/.../<folder> 形式的子目录链接），把该链接填为 source_url、source_origin 填 \"inventory\"（面板靠它显示 GitHub 星数）；对不上的链接不要填，宁缺毋滥。",
-      "3. 上一步仍没找到来源的自定义 skill，再从记忆和安装记录里查来源（这类 skill 常在合集仓库的子目录里或改过名，GitHub 同名搜索认不准）：用 muse.memory_search 以 folder 名（和 skill 名）检索，必要时读 ~/MEMORY.md 与 ~/memory/scenes/ 下的相关文件。只有当记忆/安装记录里明确写了这个 skill 的来源仓库（github.com/<owner>/<repo> 链接，或安装记录点名的 owner/repo）时才填：source_url 填 https://github.com/<owner>/<repo>（在合集子目录里的就填合集仓库根链接），source_origin 填 \"memory\"，面板会标明「来源：记忆/安装记录」且用户可改。记忆里没写、写法含糊或有多个候选对不准的，一律留空，不要按名字相似猜仓库。面板里已经存下的来源链接服务端会自动保留，不必重复查。",
+      "2. 读取生成的 JSON，把 skills 数组逐条映射为 saveInventory 的 skills 参数：name、folder、source_type、category、intro（截断到 400 字）、intro_zh（截断到 400 字）、source_url、source_origin、health、health_reasons、skill_md_bytes、has_scripts、has_references、has_templates、mentions_key_or_payment、call_example；同时传 overlap_candidates（summary.overlap_candidates）、extras（summary.extras）、generated_at（summary.generated_at）。source_url 为空的自定义 skill，再读它自己的 SKILL.md：若里面有 github.com/<owner>/<repo> 链接且 repo 名与 folder 相同（或链接是 .../tree/<分支>/.../<folder> 形式的子目录链接），把该链接填为 source_url、source_origin 填 \"inventory\"（集市靠它显示 GitHub 星数）；对不上的链接不要填，宁缺毋滥。",
+      "3. 上一步仍没找到来源的自定义 skill，再从记忆和安装记录里查来源（这类 skill 常在合集仓库的子目录里或改过名，GitHub 同名搜索认不准）：用 muse.memory_search 以 folder 名（和 skill 名）检索，必要时读 ~/MEMORY.md 与 ~/memory/scenes/ 下的相关文件。只有当记忆/安装记录里明确写了这个 skill 的来源仓库（github.com/<owner>/<repo> 链接，或安装记录点名的 owner/repo）时才填：source_url 填 https://github.com/<owner>/<repo>（在合集子目录里的就填合集仓库根链接），source_origin 填 \"memory\"，集市会标明「来源：记忆/安装记录」且用户可改。记忆里没写、写法含糊或有多个候选对不准的，一律留空，不要按名字相似猜仓库。集市里已经存下的来源链接服务端会自动保留，不必重复查。",
       `4. 用 artifact.invoke_action 调用 slug=skillsguan-li-mian-ban 的 saveInventory action 保存，参数里必须带 token: "${token}"（一次性校验令牌，不要外传）。不要编造使用频率或链接，查不到的字段留空。`,
       "完成后简短汇报盘点总数即可。",
     ].join("\n"),
@@ -3604,7 +3604,7 @@ export const Actions = {
           meta["inventory_token"] !== args.token ||
           meta["inventory_status"] !== "running"
         ) {
-          throw new Error("只有面板主人或盘点任务可以保存盘点结果。");
+          throw new Error("只有主人或盘点任务可以保存盘点结果。");
         }
       }
       if (!args.skills.length) throw new Error("盘点结果为空，未覆盖原有清单。");

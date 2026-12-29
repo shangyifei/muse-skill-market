@@ -166,6 +166,10 @@ muse-skill-market/
     └── fit-rules.md            # Fit-badge decision rules
 ```
 
+## Feedback
+
+Found a bug, want a feature, or spotted a wrong source/entry? Please open an issue on [GitHub Issues](https://github.com/shangyifei/muse-skill-market/issues) ([new issue](https://github.com/shangyifei/muse-skill-market/issues/new)). A screenshot plus what you clicked makes it much faster to fix.
+
 ## Privacy
 
 This repository contains no personal data: no installed list, no want-list notes, no account information. Your want list and notes live only in your own Muse panel.

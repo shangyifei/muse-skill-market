@@ -158,6 +158,10 @@ muse-skill-market/
     └── fit-rules.md            # 适配标记判定规则
 ```
 
+## 反馈
+
+用着有问题、想要新功能、发现某个源或条目不对，都欢迎到 [GitHub Issues](https://github.com/shangyifei/muse-skill-market/issues) 提一条（[直接新建](https://github.com/shangyifei/muse-skill-market/issues/new)）。提的时候带上截图和你点了什么，处理起来快很多。
+
 ## 隐私
 
 本仓库不含任何个人数据：没有已安装清单、没有收藏备注、没有账号信息。你的想装和备注只存在你自己的 Muse 面板里。
