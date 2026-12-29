@@ -213,6 +213,42 @@ const CATEGORY_ZH: Record<string, string> = {
   "security & systems": "安全与系统",
   "assistive technology": "辅助技术",
   "app automation via composio": "Composio应用自动化",
+  // Quality sources added 2026-12-30: VoltAgent official/community
+  // sections, hesreallyhim Skills section, anthropics/skills plugin
+  // bundles, awesome-copilot skill index, knowledge-work plugin names.
+  "official-skills": "官方技能",
+  "community-skills": "社区技能",
+  "curated-skills": "精选技能",
+  "agent-skills": "智能体技能",
+  "core skills": "官方核心技能",
+  ".net skills": ".NET技能",
+  "java skills": "Java技能",
+  "python skills": "Python技能",
+  "rust skills": "Rust技能",
+  "typescript skills": "TypeScript技能",
+  "vector databases": "向量数据库",
+  "productivity and collaboration": "效率与协作",
+  "development and testing": "开发与测试",
+  "context engineering": "上下文工程",
+  "specialized domains": "专业领域",
+  "n8n automation": "n8n自动化",
+  "document-skills": "文档技能",
+  "example-skills": "示例技能",
+  "claude-api": "Claude API",
+  "academy-guide": "学院指南",
+  "discernment-nudge": "思考提醒",
+  "enterprise-search": "企业搜索",
+  "cowork-plugin-management": "插件管理",
+  "product-management": "产品管理",
+  "bio-research": "生物研究",
+  engineering: "工程开发",
+  "small-business": "小企业经营",
+  "pdf-viewer": "PDF查看",
+  "slack-by-salesforce": "Slack协作",
+  apollo: "Apollo销售",
+  "common-room": "Common Room",
+  "brand-voice": "品牌语调",
+  "zoom-plugin": "Zoom",
 };
 
 export function categoryLabel(category: string): string {
@@ -255,6 +291,16 @@ const FIT_TEXT_CATEGORIES = new Set([
   "communication & writing", "creative & media",
   "productivity & organization", "collaboration & project management",
   "assistive technology",
+  // Quality sources: official/curated sections and office plugin
+  // categories are text/workflow skills by construction.
+  "official-skills", "curated-skills", "agent-skills",
+  "document-skills", "example-skills", "academy-guide",
+  "discernment-nudge", "enterprise-search", "product-management",
+  "bio-research", "small-business", "pdf-viewer", "brand-voice",
+  "sales", "finance", "legal", "marketing", "data", "design",
+  "productivity", "customer-support", "human-resources",
+  "operations", "vector databases", "productivity and collaboration",
+  "context engineering", "specialized domains",
 ]);
 
 export function museFitCatalog(
@@ -401,7 +447,10 @@ export function catalogIndexFields(entry: CatalogEntryLike, descriptionZh: strin
     descriptionZh,
   ].join(" ");
   const fit = museFitCatalog(
-    entry.url.includes("/tree/"),
+    // officialskills.sh links are VoltAgent's unresolved official
+    // skill pages — still a skill inside a collection, not a
+    // standalone repo.
+    entry.url.includes("/tree/") || entry.url.includes("officialskills.sh/"),
     entry.safety,
     entry.category,
     fitText,
@@ -435,6 +484,7 @@ export async function recomputeClaims(ctx: Ctx) {
     .from(schema.installedSkills)
     .orderBy(asc(schema.installedSkills.sourceType), asc(schema.installedSkills.folder));
   const assignments = new Map<number, number>();
+  const assignmentKeys = new Map<number, string>();
   if (installed.length) {
     const byFolder = new Map<string, (typeof installed)[number]>();
     const byUrl = new Map<string, (typeof installed)[number]>();
@@ -449,6 +499,7 @@ export async function recomputeClaims(ctx: Ctx) {
       .select({
         id: schema.catalogEntries.id,
         repoName: schema.catalogEntries.repoName,
+        fullName: schema.catalogEntries.fullName,
         url: schema.catalogEntries.url,
       })
       .from(schema.catalogEntries)
@@ -467,20 +518,24 @@ export async function recomputeClaims(ctx: Ctx) {
       if (!inst || claimed.has(inst.id)) continue;
       claimed.add(inst.id);
       assignments.set(c.id, inst.id);
+      assignmentKeys.set(c.id, c.fullName.toLowerCase());
     }
   }
   const current = await db
     .select({
       id: schema.catalogEntries.id,
       installedId: schema.catalogEntries.installedId,
+      fullName: schema.catalogEntries.fullName,
     })
     .from(schema.catalogEntries)
     .where(sql`${schema.catalogEntries.installedId} IS NOT NULL`);
   const currentById = new Map(current.map((r) => [r.id, r.installedId]));
   const statements: BatchItem<"sqlite">[] = [];
+  const changedKeys = new Set<string>();
   for (const row of current) {
     const want = assignments.get(row.id) ?? null;
     if (want !== row.installedId) {
+      changedKeys.add(row.fullName.toLowerCase());
       statements.push(
         db
           .update(schema.catalogEntries)
@@ -491,6 +546,8 @@ export async function recomputeClaims(ctx: Ctx) {
   }
   for (const [catalogId, installedId] of assignments) {
     if (!currentById.has(catalogId)) {
+      const key = assignmentKeys.get(catalogId);
+      if (key) changedKeys.add(key);
       statements.push(
         db
           .update(schema.catalogEntries)
@@ -504,7 +561,149 @@ export async function recomputeClaims(ctx: Ctx) {
     const [first, ...rest] = chunk;
     if (first) await db.batch([first, ...rest]);
   }
+  // A claim change can move which duplicate row represents the
+  // skill in the unified list (the claimed row always represents).
+  if (changedKeys.size) await recomputePrimary(ctx, [...changedKeys]);
   await bumpDataVersion(ctx);
+}
+
+// Representative priority when several sources list the same skill
+// (same lower(full_name)): official sources first, then curated
+// lists, then bulk indexes. The hub's 61k public index is the
+// long-tail fallback, never the face of a skill a curated source
+// also lists. Unknown (user-added) sources sit between curated and
+// bulk.
+const SOURCE_PRIORITY: Record<string, number> = {
+  "anthropics/skills": 10,
+  "anthropics/knowledge-work-plugins": 11,
+  "github/awesome-copilot": 12,
+  "hesreallyhim/awesome-claude-code": 20,
+  "voltagent/awesome-agent-skills": 21,
+  "composiohq/awesome-claude-skills": 30,
+  "zhuyansen/awesome-claude-video-skills": 31,
+  "sickn33/agentic-awesome-skills": 40,
+  "aicodedecode/awesome-muse-skills": 41,
+  "zhuyansen/agent-skills-hub": 50,
+};
+
+export function sourcePriority(ownerRepo: string): number {
+  return SOURCE_PRIORITY[ownerRepo.toLowerCase()] ?? 35;
+}
+
+// Cross-source dedup maintenance: exactly one row per
+// lower(full_name) is_primary — the card the unified list shows.
+// Same name alone is NOT a duplicate (535 distinct repos are named
+// "skills"); same owner/repo[/path] is. With keys, only those
+// groups are re-picked (sync/add/remove/inventory pass the keys
+// they touched, so this stays point lookups on the full_name index
+// at any catalog size); without keys it re-picks every duplicate
+// group plus every currently-demoted row (one-time backfill and
+// the daily safety pass — a grouped scan, ~0.5s at 70k rows, never
+// on the panel-open path once the dedup flag is set).
+export async function recomputePrimary(
+  ctx: Ctx,
+  keys?: string[],
+): Promise<{ changed: number }> {
+  const db = ctx.db<typeof schema>();
+  let groupKeys: string[];
+  if (keys) {
+    groupKeys = [...new Set(keys.map((k) => k.toLowerCase()).filter(Boolean))];
+  } else {
+    const dupRows = (await db.all(
+      sql`SELECT lower(full_name) AS k FROM catalog_entries
+          GROUP BY k HAVING COUNT(*) > 1`,
+    )) as { k: string }[];
+    const demoted = await db
+      .select({ fullName: schema.catalogEntries.fullName })
+      .from(schema.catalogEntries)
+      .where(eq(schema.catalogEntries.isPrimary, 0));
+    groupKeys = [
+      ...new Set([
+        ...dupRows.map((r) => r.k),
+        ...demoted.map((r) => r.fullName.toLowerCase()),
+      ]),
+    ];
+  }
+  if (!groupKeys.length) return { changed: 0 };
+  const sourceRows = await db
+    .select({ id: schema.sources.id, ownerRepo: schema.sources.ownerRepo })
+    .from(schema.sources);
+  const priorityBySource = new Map(
+    sourceRows.map((s) => [s.id, sourcePriority(s.ownerRepo)]),
+  );
+  type Row = {
+    id: number;
+    fullName: string;
+    sourceId: number;
+    installedId: number | null;
+    safety: string;
+    descriptionZh: string;
+    starsNum: number;
+    description: string;
+    isPrimary: number;
+  };
+  const statements: BatchItem<"sqlite">[] = [];
+  for (let i = 0; i < groupKeys.length; i += 200) {
+    const chunk = groupKeys.slice(i, i + 200);
+    const rows = (await db
+      .select({
+        id: schema.catalogEntries.id,
+        fullName: schema.catalogEntries.fullName,
+        sourceId: schema.catalogEntries.sourceId,
+        installedId: schema.catalogEntries.installedId,
+        safety: schema.catalogEntries.safety,
+        descriptionZh: schema.catalogEntries.descriptionZh,
+        starsNum: schema.catalogEntries.starsNum,
+        description: schema.catalogEntries.description,
+        isPrimary: schema.catalogEntries.isPrimary,
+      })
+      .from(schema.catalogEntries)
+      .where(
+        sql`lower(${schema.catalogEntries.fullName}) IN (${sql.join(
+          chunk.map((k) => sql`${k}`),
+          sql`, `,
+        )})`,
+      )) as Row[];
+    const groups = new Map<string, Row[]>();
+    for (const r of rows) {
+      const k = r.fullName.toLowerCase();
+      const g = groups.get(k) ?? [];
+      g.push(r);
+      groups.set(k, g);
+    }
+    for (const group of groups.values()) {
+      const ranked = [...group].sort(
+        (a, b) =>
+          Number(b.installedId !== null) - Number(a.installedId !== null) ||
+          (priorityBySource.get(a.sourceId) ?? 35) -
+            (priorityBySource.get(b.sourceId) ?? 35) ||
+          Number(b.safety !== "") - Number(a.safety !== "") ||
+          Number(b.descriptionZh !== "") - Number(a.descriptionZh !== "") ||
+          b.starsNum - a.starsNum ||
+          b.description.length - a.description.length ||
+          a.id - b.id,
+      );
+      const primaryId = ranked[0]?.id;
+      for (const r of group) {
+        const want = r.id === primaryId ? 1 : 0;
+        if (r.isPrimary !== want) {
+          statements.push(
+            db
+              .update(schema.catalogEntries)
+              .set({ isPrimary: want })
+              .where(eq(schema.catalogEntries.id, r.id)),
+          );
+        }
+      }
+    }
+  }
+  for (let i = 0; i < statements.length; i += 200) {
+    const chunk = statements.slice(i, i + 200);
+    const [first, ...rest] = chunk;
+    if (first) await db.batch([first, ...rest]);
+  }
+  if (statements.length) await bumpDataVersion(ctx);
+  return { changed: statements.length };
 }
 
 // One-time backfill of the index columns for rows stored before the
@@ -516,7 +715,31 @@ export async function ensureCatalogIndex(
   knownMeta?: Record<string, string>,
 ): Promise<{ backfilled: number }> {
   const meta = knownMeta ?? (await getMeta(ctx));
-  if (meta["catalog_index_v1"] === "1") return { backfilled: 0 };
+  if (meta["catalog_index_v1"] === "1") {
+    // Cross-source dedup backfill (is_primary, migration 0010): one
+    // full re-pick for rows stored before dedup existed. Skipped
+    // while a source sync is importing — the sync's own incremental
+    // re-pick plus the post-submit ensure cover it, and a grouped
+    // scan against chunk inserts is what hung the panel before.
+    if (meta["catalog_dedup_v1"] !== "1") {
+      let syncActive = false;
+      try {
+        const progress = meta["sync_progress"]
+          ? (JSON.parse(meta["sync_progress"]) as { startedAt?: string })
+          : null;
+        syncActive =
+          !!progress?.startedAt &&
+          Date.now() - new Date(progress.startedAt).getTime() < 15 * 60_000;
+      } catch {
+        syncActive = false;
+      }
+      if (!syncActive) {
+        await recomputePrimary(ctx);
+        await setMeta(ctx, "catalog_dedup_v1", "1");
+      }
+    }
+    return { backfilled: 0 };
+  }
   const db = ctx.db<typeof schema>();
   let backfilled = 0;
   for (;;) {
@@ -541,7 +764,9 @@ export async function ensureCatalogIndex(
     if (rows.length < 500) break;
   }
   await recomputeClaims(ctx);
+  await recomputePrimary(ctx);
   await setMeta(ctx, "catalog_index_v1", "1");
+  await setMeta(ctx, "catalog_dedup_v1", "1");
   return { backfilled };
 }
 
@@ -588,7 +813,19 @@ export type ItemQuery = {
   limit: number;
 };
 
-type PushFilters = Pick<ItemQuery, "tab" | "category" | "source" | "fit">;
+type PushFilters = Pick<ItemQuery, "tab" | "category" | "source" | "fit"> & {
+  // Cross-source dedup: the unified list shows one representative
+  // row per skill (is_primary). Filtering by one specific source
+  // shows that source's full table instead — duplicates included —
+  // so a source can be browsed as published. filterCounts passes
+  // dedupe:false and applies the rule per facet in JS.
+  dedupe?: boolean;
+};
+
+function dedupeApplies(push: PushFilters): boolean {
+  if (push.dedupe !== undefined) return push.dedupe;
+  return !(push.source && push.source !== "custom" && push.source !== "system");
+}
 
 // Branch-level equivalents of the outer filterConditions() test, so
 // SQLite seeks the covering index (catalog_list_idx, migration
@@ -604,6 +841,7 @@ function branchConditions(push: PushFilters): {
 } {
   const catalog: SQL[] = [];
   const installed: SQL[] = [];
+  if (dedupeApplies(push)) catalog.push(sql`c.is_primary = 1`);
   if (push.tab === "installed") {
     catalog.push(sql`c.installed_id IS NOT NULL`);
   } else if (push.tab === "uninstalled") {
@@ -668,7 +906,7 @@ function itemsUnion(
   const needMarks = (opts.needWant ?? false) || blob === "search";
   const branch = opts.push
     ? branchConditions(opts.push)
-    : { catalog: [] as SQL[], installed: [] as SQL[] };
+    : { catalog: [sql`c.is_primary = 1`], installed: [] as SQL[] };
   const catalogBlob =
     blob === "search"
       ? sql`c.search_text
@@ -734,11 +972,13 @@ function itemsUnion(
         ELSE -1
       END AS rank_stars,
       source_stars,
+      is_primary,
       search_blob,
       suggest_blob
     FROM (
       SELECT
         c.id AS catalog_id,
+        c.is_primary AS is_primary,
         i.id AS installed_id,
         lower(c.full_name) AS item_key,
         c.repo_name AS name,
@@ -779,6 +1019,7 @@ function itemsUnion(
       i.source_type AS source_type,
       CASE WHEN i.stars_text <> '' THEN i.stars_num ELSE -1 END AS rank_stars,
       0 AS source_stars,
+      1 AS is_primary,
       ${installedBlob} AS search_blob,
       ${installedSuggest} AS suggest_blob
     FROM installed_skills i
@@ -794,6 +1035,7 @@ export type PanelAggregates = {
     custom: number;
     system: number;
     catalog: number;
+    duplicatesMerged: number;
     uninstalled: number;
     want: number;
     fitUninstalled: Record<FitLevel, number>;
@@ -831,7 +1073,14 @@ export async function getAggregates(
     (opts?.serveStale || meta["panel_agg_version"] === version)
   ) {
     try {
-      return JSON.parse(meta["panel_aggregates"]) as PanelAggregates;
+      const cached = JSON.parse(meta["panel_aggregates"]) as PanelAggregates;
+      // Aggregates cached before cross-source dedup lack the field;
+      // recompute rather than serve counts that include duplicates.
+      if (typeof cached.stats?.duplicatesMerged === "number") return cached;
+      if (opts?.serveStale) {
+        cached.stats.duplicatesMerged = 0;
+        return cached;
+      }
     } catch {
       // fall through and recompute
     }
@@ -853,8 +1102,9 @@ export async function getAggregates(
     .select({ sourceType: schema.installedSkills.sourceType })
     .from(schema.installedSkills);
   const catalogCountRows = (await db.all(
-    sql`SELECT COUNT(*) AS n FROM catalog_entries`,
-  )) as { n: number }[];
+    sql`SELECT COUNT(*) AS raw, coalesce(SUM(is_primary), 0) AS primary_n
+        FROM catalog_entries`,
+  )) as { raw: number; primary_n: number }[];
 
   const emptyFit = (): Record<FitLevel, number> => ({ fit: 0, caution: 0, unfit: 0 });
   const tabDefs: Record<TabId, (g: GroupRow) => boolean> = {
@@ -900,7 +1150,12 @@ export async function getAggregates(
       installed: installedRows.length,
       custom: installedRows.filter((r) => r.sourceType === "custom").length,
       system: installedRows.filter((r) => r.sourceType === "system").length,
-      catalog: catalogCountRows[0]?.n ?? 0,
+      // Catalog headline counts distinct skills (representative
+      // rows); duplicatesMerged is how many cross-source listings
+      // were folded into them.
+      catalog: catalogCountRows[0]?.primary_n ?? 0,
+      duplicatesMerged:
+        (catalogCountRows[0]?.raw ?? 0) - (catalogCountRows[0]?.primary_n ?? 0),
       uninstalled,
       want,
       fitUninstalled,
@@ -1010,6 +1265,9 @@ export type PanelItem = {
   sourceStars: number;
   fit: FitLevel;
   fitReasons: string[];
+  // Other sources listing this same skill (owner/repo), folded into
+  // this one card by cross-source dedup; empty when listed once.
+  alsoIn: string[];
 };
 
 // One page of the unified list: search / tab / category / source /
@@ -1113,6 +1371,50 @@ export async function queryItems(
   ]);
   const sourceById = new Map(sourceRows.map((s) => [s.id, s]));
   const marks = new Map(markRows.map((m) => [m.markKey, m]));
+  // Duplicate listings of the page's skills in other sources, for
+  // the detail view's 另被 X 收录 line. One indexed lookup by
+  // lower(full_name) for the page's keys.
+  const alsoInByKey = new Map<string, string[]>();
+  if (catalogRows.length) {
+    const pageKeys = [...new Set(catalogRows.map((c) => c.fullName.toLowerCase()))];
+    const dupRows = await db
+      .select({
+        fullName: schema.catalogEntries.fullName,
+        sourceId: schema.catalogEntries.sourceId,
+      })
+      .from(schema.catalogEntries)
+      .where(
+        sql`lower(${schema.catalogEntries.fullName}) IN (${sql.join(
+          pageKeys.map((k) => sql`${k}`),
+          sql`, `,
+        )})`,
+      );
+    const dupSourceIds = [...new Set(dupRows.map((r) => r.sourceId))].filter(
+      (id) => !sourceById.has(id),
+    );
+    if (dupSourceIds.length) {
+      const extra = await db
+        .select()
+        .from(schema.sources)
+        .where(inArray(schema.sources.id, dupSourceIds));
+      for (const s of extra) sourceById.set(s.id, s);
+    }
+    const ownSourceByKey = new Map(
+      catalogRows.map((c) => [c.fullName.toLowerCase(), c.sourceId]),
+    );
+    for (const r of dupRows) {
+      const k = r.fullName.toLowerCase();
+      if (r.sourceId === ownSourceByKey.get(k)) continue;
+      const ownerRepo = sourceById.get(r.sourceId)?.ownerRepo;
+      if (!ownerRepo) continue;
+      const list = alsoInByKey.get(k) ?? [];
+      if (!list.includes(ownerRepo)) list.push(ownerRepo);
+      alsoInByKey.set(k, list);
+    }
+    for (const list of alsoInByKey.values()) {
+      list.sort((a, b) => sourcePriority(a) - sourcePriority(b));
+    }
+  }
 
   const items: PanelItem[] = [];
   for (const row of pageRows) {
@@ -1184,6 +1486,7 @@ export async function queryItems(
       })(),
       fit,
       fitReasons,
+      alsoIn: cat ? (alsoInByKey.get(key) ?? []) : [],
     });
   }
   return { total, items };
@@ -1230,18 +1533,20 @@ export async function filterCounts(
     fit: string;
     source_id: number | null;
     source_type: string | null;
+    is_primary: number;
     n: number;
   };
   const groups = (await db.all(
-    sql`SELECT category, fit, source_id, source_type, COUNT(*) AS n
+    sql`SELECT category, fit, source_id, source_type, is_primary, COUNT(*) AS n
         FROM (${itemsUnion({
           blob: args.q.trim().length > 0 ? "search" : "none",
           needWant: args.tab === "want",
           // Only the tab pushes down: category/source/fit facets are
-          // applied per-dimension in JS below.
-          push: { tab: args.tab, category: "", source: "", fit: "" },
+          // applied per-dimension in JS below, and dedup is applied
+          // per facet there too (see the counting loop).
+          push: { tab: args.tab, category: "", source: "", fit: "", dedupe: false },
         })}) ${where}
-        GROUP BY category, fit, source_id, source_type`,
+        GROUP BY category, fit, source_id, source_type, is_primary`,
   )) as GroupRow[];
 
   const sourceIdWanted =
@@ -1262,19 +1567,28 @@ export async function filterCounts(
   let fitTotal = 0;
   const sources = { total: 0, custom: 0, system: 0, byId: [] as { sourceId: number; count: number }[] };
   const byId = new Map<number, number>();
+  // Dedup rule per facet, mirroring what picking the option shows:
+  // category/fit options count representative rows, unless a single
+  // source is selected (then that source's full table, duplicates
+  // included); a source option counts that source's full table,
+  // while 全部来源 / 已装自定义 / 系统自带 count representatives.
+  const singleSource = sourceIdWanted !== null;
   for (const g of groups) {
-    if (matchSource(g) && matchFit(g)) {
+    const representative = g.is_primary === 1;
+    if (matchSource(g) && matchFit(g) && (singleSource || representative)) {
       categoryTotal += g.n;
       if (g.category) catCounts.set(g.category, (catCounts.get(g.category) ?? 0) + g.n);
     }
-    if (matchSource(g) && matchCategory(g)) {
+    if (matchSource(g) && matchCategory(g) && (singleSource || representative)) {
       fitTotal += g.n;
       if (g.fit === "fit" || g.fit === "caution" || g.fit === "unfit") fit[g.fit] += g.n;
     }
     if (matchCategory(g) && matchFit(g)) {
-      sources.total += g.n;
-      if (g.source_type === "custom") sources.custom += g.n;
-      if (g.source_type === "system") sources.system += g.n;
+      if (representative) {
+        sources.total += g.n;
+        if (g.source_type === "custom") sources.custom += g.n;
+        if (g.source_type === "system") sources.system += g.n;
+      }
       if (g.source_id !== null) byId.set(g.source_id, (byId.get(g.source_id) ?? 0) + g.n);
     }
   }

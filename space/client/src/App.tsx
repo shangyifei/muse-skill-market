@@ -588,6 +588,9 @@ const SkillCard = memo(function SkillCard({
           {item.catalog && (
             <p>
               收录源：{sourceName}
+              {item.alsoIn.length > 0
+                ? ` · 另被 ${item.alsoIn.join("、")} 收录（重复已合并成这一张卡）`
+                : ""}
               {item.catalog.description &&
               item.catalog.description !== item.description
                 ? ` · 原文描述：${item.catalog.description}`
@@ -1671,7 +1674,11 @@ export function App() {
             </span>
             <span className="mt-1 block">
               目录 <span className="mono font-semibold tabular-nums text-[var(--text)]">{fmtCount(data.stats.catalog)}</span>
-              （{data.sources.length} 个源）· 盘点于 {formatTime(data.meta.lastInventoryAt)}
+              （{data.sources.length} 个源
+              {data.stats.duplicatesMerged > 0
+                ? ` · ${fmtCount(data.stats.duplicatesMerged)} 条重复已合并`
+                : ""}
+              ）· 盘点于 {formatTime(data.meta.lastInventoryAt)}
               {data.meta.inventoryStatus === "running" ? " · 重新盘点中…" : ""}
             </span>
             <span className="mt-1 block">
@@ -1766,8 +1773,11 @@ export function App() {
             <h2 className="text-base font-semibold">收录源</h2>
             <p className="mt-1 text-xs leading-relaxed text-[var(--dim)]">
               贴一个 GitHub 仓库链接：带结构化目录（catalog.csv /
-              skills_index.json）或 awesome 清单的仓库会整表收录，单个 skill
-              仓库就收录它自己。同步只拉目录信息，不会安装任何东西。
+              skills_index.json）、技能索引表、插件市场清单或 awesome
+              清单的仓库会整表收录，单个 skill 仓库就收录它自己。同一个
+              skill 被多个源收录时，列表里只显示一张卡（优先官方/精选源，
+              详情里标注另被哪些源收录）；按单个源筛选时能看该源的全表。
+              同步只拉目录信息，不会安装任何东西。
             </p>
             <form
               className="mt-3 flex flex-col gap-2"

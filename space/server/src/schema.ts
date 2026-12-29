@@ -54,6 +54,15 @@ export const catalogEntries = sqliteTable("catalog_entries", {
   // 1 when the description is mostly English and wants a Chinese
   // translation, so translation progress is an indexed count.
   descNeedsZh: integer("desc_needs_zh").notNull().default(0),
+  // Cross-source dedup: the same skill (same lower(full_name) —
+  // owner/repo or owner/repo/path) listed by several sources shows
+  // as one card in the unified list. Exactly one row per full_name
+  // is primary (installed claim first, then official/curated source
+  // priority); the rest stay stored for per-source browsing and are
+  // named in the detail view （另被 X 收录）. Maintained incrementally
+  // for affected keys on sync/add/remove/inventory (see
+  // recomputePrimary in catalog-index.ts).
+  isPrimary: integer("is_primary").notNull().default(1),
 });
 
 export const installedSkills = sqliteTable("installed_skills", {

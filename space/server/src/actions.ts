@@ -14,6 +14,7 @@ import {
   needsZh,
   queryItems,
   recomputeClaims,
+  recomputePrimary,
   setMeta,
   suggestItems,
 } from "./catalog-index";
@@ -54,16 +55,54 @@ const BIG_SOURCES = [
   },
 ];
 
+// Quality sources the user asked to add on 2026-12-30 after asking
+// for better / hottest sources: the three official ones recommended
+// first (anthropics/skills, github/awesome-copilot,
+// anthropics/knowledge-work-plugins) plus the two curated lists the
+// panel was missing (hesreallyhim/awesome-claude-code — only its
+// Skills section is catalogued, the rest is tools/plugins — and
+// VoltAgent/awesome-agent-skills, grouped by publishing team).
+// ensureQualitySources adds whichever are missing, exactly once.
+// These overlap the existing sources heavily; cross-source dedup
+// (is_primary) folds same-skill listings into one card.
+const QUALITY_SOURCES = [
+  {
+    url: "https://github.com/anthropics/skills",
+    ownerRepo: "anthropics/skills",
+    name: "skills（Anthropic 官方技能）",
+  },
+  {
+    url: "https://github.com/hesreallyhim/awesome-claude-code",
+    ownerRepo: "hesreallyhim/awesome-claude-code",
+    name: "awesome-claude-code（精选 · Skills 节）",
+  },
+  {
+    url: "https://github.com/github/awesome-copilot",
+    ownerRepo: "github/awesome-copilot",
+    name: "awesome-copilot（GitHub 官方技能目录）",
+  },
+  {
+    url: "https://github.com/anthropics/knowledge-work-plugins",
+    ownerRepo: "anthropics/knowledge-work-plugins",
+    name: "knowledge-work-plugins（Anthropic 办公技能）",
+  },
+  {
+    url: "https://github.com/VoltAgent/awesome-agent-skills",
+    ownerRepo: "VoltAgent/awesome-agent-skills",
+    name: "awesome-agent-skills（官方团队分组精选）",
+  },
+];
+
 // Installed custom skills whose source repo GitHub same-name search
-// cannot determine (collection subdirectories, renamed repos), but
-// whose provenance the user's memory / install records / the skill's
-// own files do record — gathered 2026-12-29 at the user's request
-// （面板盘点：GitHub 查不到就从记忆查来源）. ensureMemorySources fills
-// these into source_url only where it is still empty, labeled
-// source_origin "memory"; a link the user already filled is never
-// overwritten, and the remaining installed skills had no evidence,
-// so they stay blank rather than guessed.
-const MEMORY_SOURCES: Record<string, string> = {}; // published package: empty; filled only from the installing user's own records
+// cannot determine, but whose provenance the installing user's own
+// memory / install records / the skill's own files do record.
+// ensureMemorySources fills these into source_url only where it is
+// still empty, labeled source_origin "memory"; a link the user
+// already filled is never overwritten, and skills with no evidence
+// stay blank rather than guessed. Published package ships EMPTY:
+// filled only from the installing user's own records, never with
+// another user's provenance map.
+const MEMORY_SOURCES: Record<string, string> = {};
 
 const installedSkillInput = z.object({
   name: z.string().min(1).max(200),
@@ -312,20 +351,46 @@ function cleanCategory(raw: string): string {
 function cleanListDescription(raw: string): string {
   return raw
     .replace(/\s*\*By \[[^\]]*\]\([^)]*\)\*\s*$/i, "")
+    .replace(/<[^>]+>/g, " ")
     .replace(/\[([^\]]+)\]\([^)]*\)/g, "$1")
     .replace(/\*\*([^*]+)\*\*/g, "$1")
     .replace(/`([^`]+)`/g, "$1")
+    .replace(/&amp;/g, "&")
+    .replace(/\s+/g, " ")
     .trim()
     .slice(0, 500);
 }
 
-// README catalogs come in two shapes: table rows under ## headings
-// (awesome-claude-video-skills) and list items under ## Skills / ###
-// category headings (ComposioHQ/awesome-claude-skills), where links
-// may point at a standalone repo, a subdirectory of another repo
-// (…/tree/<branch>/<path>), or a relative directory of the source
-// repo itself (./docx/). When the README has a ## Skills section,
-// only that section is catalogued — the rest is docs/resources.
+// README section titles as catalog categories, folded where a list
+// groups by publisher instead of topic: VoltAgent's per-team
+// sections ("Official Claude Skills", "Skills by Stripe Team", …)
+// are one 官方技能 category, not sixty English ones. A bare Skills
+// section (hesreallyhim) is 精选技能； Community Skills keeps its
+// own bucket until a subcategory heading overrides it.
+function normalizeCategory(raw: string): string {
+  const title = cleanCategory(raw);
+  const lower = title.toLowerCase();
+  if (/^official\b.*\bskills\b/.test(lower) || /\bskills by\b/.test(lower)) {
+    return "official-skills";
+  }
+  if (lower === "skills") return "curated-skills";
+  if (lower === "community skills") return "community-skills";
+  return title;
+}
+
+// README catalogs come in a few shapes: table rows under ##
+// headings (awesome-claude-video-skills) and list items under ##
+// Skills / ### category headings (ComposioHQ/awesome-claude-skills),
+// where links may point at a standalone repo, a subdirectory of
+// another repo (…/tree/<branch>/<path> or …/blob/<branch>/<path>/
+// SKILL.md), a relative directory of the source repo itself
+// (./docx/), or an officialskills.sh skill page (VoltAgent's
+// official sections; resolved to the real GitHub path after
+// parsing). List items may be bold (VoltAgent) or carry a
+// "by [author](…)" segment (hesreallyhim). Categories come from
+// ##/### headings and <details><summary> group titles. When the
+// README has a ## Skills section, only that section is catalogued
+// — the rest is docs/resources (hesreallyhim's tools/plugins).
 function parseCatalogMarkdown(
   md: string,
   owner: string,
@@ -350,15 +415,22 @@ function parseCatalogMarkdown(
       const title = cleanCategory(heading2[1]);
       if (hasSkillsSection) {
         inCatalog = title.toLowerCase() === "skills";
-        category = "";
+        category = inCatalog ? "curated-skills" : "";
       } else {
-        category = title;
+        category = normalizeCategory(heading2[1]);
       }
       continue;
     }
     const heading3 = line.match(/^###\s+(.+)/);
     if (heading3?.[1]) {
-      if (inCatalog) category = cleanCategory(heading3[1]);
+      if (inCatalog) category = normalizeCategory(heading3[1]);
+      continue;
+    }
+    const summary = line.match(
+      /<summary>\s*<h3[^>]*>([^<]+)<\/h3>\s*<\/summary>/i,
+    );
+    if (summary?.[1]) {
+      if (inCatalog) category = normalizeCategory(summary[1]);
       continue;
     }
     if (!inCatalog) continue;
@@ -381,13 +453,36 @@ function parseCatalogMarkdown(
       });
       continue;
     }
-    // List item: - [name](link) - description
+    // List item: - [name](link) - description, optionally bold
+    // (VoltAgent) or with a "by [author](…)" segment (hesreallyhim).
     const item = line.match(
-      /^\s*[-*]\s+\[([^\]]+)\]\(([^)\s]+)\)\s*(?:[-–—:：]\s*(.*))?$/,
+      /^\s*[-*]\s+(?:\*\*)?\[([^\]]+)\]\(([^)\s]+)\)(?:\*\*)?\s*(?:by\s+\[[^\]]*\]\([^)]*\)\s*)?(?:[-–—:：]\s*(.*))?$/,
     );
     if (!item?.[1] || !item[2]) continue;
     const description = cleanListDescription(item[3] ?? "");
     const link = item[2];
+    const displayTail = item[1].trim().split("/").pop() ?? item[1].trim();
+    // VoltAgent official sections link officialskills.sh pages
+    // (/<owner>/skills/<skill>); the real repo/path is resolved
+    // from the page after parsing (resolveOfficialSkills). Until
+    // then the slug itself is the identity.
+    const official = link.match(
+      /^https:\/\/officialskills\.sh\/([\w.-]+)\/([\w.-]+)\/([\w.-]+)\/?$/,
+    );
+    if (official?.[1] && official[2] && official[3]) {
+      push({
+        fullName: `${official[1]}/${official[2]}/${official[3]}`,
+        repoName: official[3],
+        url: link.replace(/\/$/, ""),
+        starsText: "",
+        starsNum: 0,
+        description,
+        category,
+        safety: "",
+        safetyUrl: "",
+      });
+      continue;
+    }
     const tree = link.match(
       /^https:\/\/github\.com\/([\w.-]+)\/([\w.-]+)\/tree\/([\w.-]+)\/(.+?)\/?$/,
     );
@@ -404,6 +499,41 @@ function parseCatalogMarkdown(
         safety: "",
         safetyUrl: "",
       });
+      continue;
+    }
+    // Blob link to a skill file: …/blob/<branch>/<path>/SKILL.md is
+    // the skill at <path>; a root SKILL.md is the repo itself.
+    const blob = link.match(
+      /^https:\/\/github\.com\/([\w.-]+)\/([\w.-]+)\/blob\/([\w.-]+)\/(.+?)\/?$/,
+    );
+    if (blob?.[1] && blob[2] && blob[3] && blob[4]) {
+      const filePath = blob[4].replace(/^\/+|\/+$/g, "");
+      const dir = filePath.replace(/\/?[^/]+\.md$/i, "");
+      if (!dir) {
+        push({
+          fullName: `${blob[1]}/${blob[2]}`,
+          repoName: blob[2],
+          url: `https://github.com/${blob[1]}/${blob[2]}`,
+          starsText: "",
+          starsNum: 0,
+          description,
+          category,
+          safety: "",
+          safetyUrl: "",
+        });
+      } else {
+        push({
+          fullName: `${blob[1]}/${blob[2]}/${dir}`,
+          repoName: displayTail || (dir.split("/").pop() ?? dir),
+          url: `https://github.com/${blob[1]}/${blob[2]}/tree/${blob[3]}/${dir}`,
+          starsText: "",
+          starsNum: 0,
+          description,
+          category,
+          safety: "",
+          safetyUrl: "",
+        });
+      }
       continue;
     }
     const standalone = link.match(
@@ -423,7 +553,9 @@ function parseCatalogMarkdown(
       });
       continue;
     }
-    const relative = link.match(/^\.\/([\w.-]+(?:\/[\w.-]+)*)\/?$/);
+    const relative =
+      link.match(/^\.\/([\w.-]+(?:\/[\w.-]+)*)\/?$/) ??
+      link.match(/^\.\.\/(skills\/[\w.-]+)\/SKILL\.md$/i);
     if (relative?.[1]) {
       const path = relative[1];
       push({
@@ -592,6 +724,315 @@ function parseSkillsIndexJson(
   return out;
 }
 
+// ---------- In-repo skill catalogs (official sources) ----------
+// Official skill repos don't publish an awesome-list README; their
+// catalog is the repo itself. Three shapes, tried in fetch order:
+// docs/README.skills.md table (github/awesome-copilot: one row per
+// skill under skills/<name>/), marketplace.json plugin bundles
+// (anthropics/skills lists skills[] paths; anthropics/
+// knowledge-work-plugins local plugins each hold skills/<name>/),
+// and the README list parser above for curated lists.
+
+async function fetchText(url: string): Promise<string | null> {
+  try {
+    const res = await fetch(url, {
+      headers: { "User-Agent": "muse-skills-panel" },
+      signal: AbortSignal.timeout(20_000),
+    });
+    if (!res.ok) return null;
+    return await res.text();
+  } catch {
+    return null;
+  }
+}
+
+function rawUrl(owner: string, repo: string, branch: string, path: string): string {
+  const encoded = path.split("/").map(encodeURIComponent).join("/");
+  return `https://raw.githubusercontent.com/${owner}/${repo}/${branch}/${encoded}`;
+}
+
+async function mapConcurrent<T, R>(
+  items: T[],
+  limit: number,
+  fn: (item: T) => Promise<R>,
+  onProgress?: (done: number, total: number) => Promise<void>,
+): Promise<R[]> {
+  const out: R[] = new Array(items.length) as R[];
+  let next = 0;
+  let done = 0;
+  const workers = Array.from(
+    { length: Math.min(limit, items.length) },
+    async () => {
+      while (next < items.length) {
+        const i = next++;
+        const item = items[i];
+        if (item === undefined) break;
+        out[i] = await fn(item);
+        done += 1;
+        if (done % 25 === 0 || done === items.length) {
+          await onProgress?.(done, items.length);
+        }
+      }
+    },
+  );
+  await Promise.all(workers);
+  return out;
+}
+
+function dedupeDrafts(entries: CatalogDraft[]): CatalogDraft[] {
+  const seen = new Set<string>();
+  const out: CatalogDraft[] = [];
+  for (const e of entries) {
+    const key = e.fullName.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(e);
+  }
+  return out;
+}
+
+// docs/README.skills.md: | [name](../skills/<name>/SKILL.md)… | desc | assets |
+function parseSkillsTableMarkdown(
+  md: string,
+  owner: string,
+  repo: string,
+  branch: string,
+): CatalogDraft[] {
+  const out: CatalogDraft[] = [];
+  for (const line of md.split("\n")) {
+    const row = line.match(
+      /^\|\s*\[([^\]]+)\]\(\.\.\/(skills\/[\w.-]+)\/SKILL\.md\)[^|]*\|([^|]*)\|/i,
+    );
+    if (!row?.[1] || !row[2]) continue;
+    out.push(
+      subdirEntry(
+        owner,
+        repo,
+        branch,
+        row[1].trim(),
+        row[2],
+        cleanListDescription(row[3] ?? ""),
+        "agent-skills",
+        "",
+      ),
+    );
+  }
+  return dedupeDrafts(out);
+}
+
+// SKILL.md frontmatter description (name is the directory's; the
+// frontmatter name occasionally differs and folder matching for
+// installed claims wants the directory).
+function skillMdDescription(md: string): string {
+  const fm = md.match(/^---\n([\s\S]*?)\n---/);
+  if (!fm?.[1]) return "";
+  const lines = fm[1].split("\n");
+  for (let i = 0; i < lines.length; i++) {
+    const m = (lines[i] ?? "").match(/^description:\s*(.*)$/);
+    if (!m) continue;
+    let value = (m[1] ?? "").trim();
+    if (value === ">" || value === ">-" || value === "|" || value === "|-") {
+      const parts: string[] = [];
+      for (let j = i + 1; j < lines.length; j++) {
+        const next = lines[j] ?? "";
+        if (!/^\s+\S/.test(next)) break;
+        parts.push(next.trim());
+      }
+      value = parts.join(" ");
+    }
+    return value.replace(/^["']|["']$/g, "").trim().slice(0, 300);
+  }
+  return "";
+}
+
+// Directory listing of one repo path without the GitHub API (which
+// rate-limits at 60/hr unauthenticated on a shared IP): the repo
+// web page embeds its tree as JSON. Used to discover
+// <plugin>/skills/<name>/ in marketplace repos.
+async function listRepoDir(
+  owner: string,
+  repo: string,
+  branch: string,
+  path: string,
+): Promise<string[]> {
+  const encoded = path.split("/").map(encodeURIComponent).join("/");
+  const html = await fetchText(
+    `https://github.com/${owner}/${repo}/tree/${branch}/${encoded}`,
+  );
+  if (!html) return [];
+  const m = html.match(
+    /<script type="application\/json" data-target="react-app\.embeddedData">([\s\S]*?)<\/script>/,
+  );
+  if (!m?.[1]) return [];
+  try {
+    const data = JSON.parse(m[1]) as {
+      payload?: {
+        codeViewTreeRoute?: {
+          tree?: { items?: { name?: string; contentType?: string }[] };
+        };
+      };
+    };
+    const items = data.payload?.codeViewTreeRoute?.tree?.items ?? [];
+    return items
+      .filter((i) => i.contentType === "directory" && i.name)
+      .map((i) => i.name as string);
+  } catch {
+    return [];
+  }
+}
+
+type MarketplacePlugin = {
+  name?: unknown;
+  description?: unknown;
+  category?: unknown;
+  source?: unknown;
+  skills?: unknown;
+};
+
+// marketplace.json (.claude-plugin/ or .github/plugin/): plugins
+// with an explicit skills[] list, plus local plugins whose skills
+// live under <source>/skills/<name>/. External plugins (source is
+// an object pointing at another repo) are skipped — they are
+// plugin bundles, not skills in this repo, and cataloguing them as
+// skills would mislabel them. Descriptions come from each
+// SKILL.md frontmatter, fetched in parallel; the plugin
+// description is the fallback.
+async function fetchMarketplaceCatalog(
+  owner: string,
+  repo: string,
+  branch: string,
+  onProgress?: ProgressFn,
+): Promise<CatalogDraft[]> {
+  let plugins: MarketplacePlugin[] = [];
+  for (const file of [
+    ".claude-plugin/marketplace.json",
+    ".github/plugin/marketplace.json",
+  ]) {
+    const text = await fetchText(rawUrl(owner, repo, branch, file));
+    if (!text) continue;
+    try {
+      const parsed = JSON.parse(text) as { plugins?: unknown };
+      if (Array.isArray(parsed.plugins)) {
+        plugins = parsed.plugins as MarketplacePlugin[];
+        break;
+      }
+    } catch {
+      // try the next location
+    }
+  }
+  if (!plugins.length) return [];
+
+  type Pending = { path: string; category: string; fallbackDesc: string };
+  const pending: Pending[] = [];
+  const localPlugins: { base: string; category: string; fallbackDesc: string }[] =
+    [];
+  for (const plugin of plugins) {
+    const name = typeof plugin.name === "string" ? plugin.name.trim() : "";
+    if (!name) continue;
+    const description =
+      typeof plugin.description === "string" ? plugin.description : "";
+    const category =
+      typeof plugin.category === "string" && plugin.category.trim()
+        ? plugin.category.trim()
+        : name;
+    const source = typeof plugin.source === "string" ? plugin.source : null;
+    const base = (source ?? "./").replace(/^\.\//, "").replace(/\/$/, "");
+    if (Array.isArray(plugin.skills)) {
+      for (const skillPath of plugin.skills) {
+        if (typeof skillPath !== "string") continue;
+        const rel = skillPath.replace(/^\.\//, "").replace(/\/$/, "");
+        if (!rel) continue;
+        pending.push({
+          path: base ? `${base}/${rel}` : rel,
+          category,
+          fallbackDesc: description,
+        });
+      }
+    } else if (source !== null && base) {
+      localPlugins.push({ base, category, fallbackDesc: description });
+    }
+  }
+  if (localPlugins.length) {
+    await onProgress?.("拉取插件目录", 0, localPlugins.length);
+    const listings = await mapConcurrent(localPlugins, 8, async (plugin) => ({
+      plugin,
+      dirs: await listRepoDir(owner, repo, branch, `${plugin.base}/skills`),
+    }));
+    for (const { plugin, dirs } of listings) {
+      for (const dir of dirs) {
+        pending.push({
+          path: `${plugin.base}/skills/${dir}`,
+          category: plugin.category,
+          fallbackDesc: plugin.fallbackDesc,
+        });
+      }
+    }
+  }
+  if (pending.length < 3) return [];
+  await onProgress?.("拉取技能说明", 0, pending.length);
+  const entries = await mapConcurrent(
+    pending,
+    12,
+    async (p) => {
+      const md = await fetchText(
+        rawUrl(owner, repo, branch, `${p.path}/SKILL.md`),
+      );
+      const description = (md ? skillMdDescription(md) : "") || p.fallbackDesc;
+      return subdirEntry(
+        owner,
+        repo,
+        branch,
+        p.path.split("/").pop() ?? p.path,
+        p.path,
+        description,
+        p.category,
+        "",
+      );
+    },
+    async (done, total) => {
+      await onProgress?.("拉取技能说明", done, total);
+    },
+  );
+  return dedupeDrafts(entries);
+}
+
+// VoltAgent's official sections link officialskills.sh skill pages
+// instead of GitHub; each page carries the real GitHub tree link
+// (the repo/path pattern varies per publisher, so it cannot be
+// derived from the slug). Resolve in parallel with progress;
+// unresolved pages keep their officialskills.sh URL and slug
+// identity rather than being dropped.
+async function resolveOfficialSkills(
+  entries: CatalogDraft[],
+  onProgress?: ProgressFn,
+): Promise<CatalogDraft[]> {
+  const targets = entries.filter((e) => e.url.includes("officialskills.sh/"));
+  if (!targets.length) return entries;
+  await onProgress?.("解析官方链接", 0, targets.length);
+  await mapConcurrent(
+    targets,
+    16,
+    async (entry) => {
+      const html = await fetchText(entry.url);
+      if (!html) return;
+      const m = html.match(
+        /https:\/\/github\.com\/([\w.-]+)\/([\w.-]+)\/tree\/([\w.-]+)\/([^"\\ <]+)/,
+      );
+      if (!m?.[1] || !m[2] || !m[3] || !m[4]) return;
+      const path = decodeURIComponent(m[4]).replace(/\/$/, "");
+      entry.url = `https://github.com/${m[1]}/${m[2]}/tree/${m[3]}/${path}`;
+      entry.fullName = `${m[1]}/${m[2]}/${path}`;
+      // repoName keeps the listed skill name: the directory tail
+      // occasionally differs (hashicorp/azure-verified-modules
+      // lives at terraform/code-generation).
+    },
+    async (done, total) => {
+      await onProgress?.("解析官方链接", done, total);
+    },
+  );
+  return dedupeDrafts(entries);
+}
+
 // agent-skills-hub's catalog does not live in its repo (the repo is
 // the site's code; the 267k+ directory sits in its hosted database,
 // which its NOTICE reserves to the site itself). The sanctioned
@@ -687,77 +1128,110 @@ async function fetchSourceCatalog(
   entries: CatalogDraft[];
   sourceStars: number;
 }> {
-  const apiRes = await fetch(`https://api.github.com/repos/${owner}/${repo}`, {
-    headers: GH_HEADERS,
-  });
-  if (apiRes.status === 404) throw new Error(`找不到仓库 ${owner}/${repo}，检查一下链接。`);
-  if (!apiRes.ok) throw new Error(`GitHub 接口返回 ${apiRes.status}，稍后再试。`);
-  const api = (await apiRes.json()) as {
-    default_branch?: string;
-    description?: string | null;
-    stargazers_count?: number;
-    name?: string;
-  };
-  const branch = api.default_branch ?? "main";
   const fullName = `${owner}/${repo}`;
+  // The repo API gives the default branch + source stars, but its
+  // unauthenticated quota (60/hr, shared IP) is often exhausted —
+  // adding several sources at once would fail on it. A rate-limited
+  // or failed API call falls back to probing raw files on the
+  // usual branch names; source stars stay unknown (0) until the
+  // on-view lookup fills them, and a resync keeps the stored count.
+  let branches = ["main", "master"];
+  let sourceStars = 0;
+  let repoDescription = "";
+  try {
+    const apiRes = await fetch(`https://api.github.com/repos/${owner}/${repo}`, {
+      headers: GH_HEADERS,
+      signal: AbortSignal.timeout(20_000),
+    });
+    if (apiRes.status === 404) {
+      throw new Error(`找不到仓库 ${owner}/${repo}，检查一下链接。`);
+    }
+    if (apiRes.ok) {
+      const api = (await apiRes.json()) as {
+        default_branch?: string;
+        description?: string | null;
+        stargazers_count?: number;
+      };
+      branches = [api.default_branch ?? "main"];
+      sourceStars = api.stargazers_count ?? 0;
+      repoDescription = api.description ?? "";
+    }
+  } catch (e) {
+    if (e instanceof Error && e.message.startsWith("找不到仓库")) throw e;
+    // Network/API failure: raw probing below decides.
+  }
 
   // agent-skills-hub publishes its catalog as a public search index,
   // not in the repo (see fetchHubCatalog).
   if (fullName.toLowerCase() === "zhuyansen/agent-skills-hub") {
     const entries = await fetchHubCatalog(onProgress);
-    return {
-      kind: "list",
-      name: repo,
-      entries,
-      sourceStars: api.stargazers_count ?? 0,
-    };
+    return { kind: "list", name: repo, entries, sourceStars };
   }
 
-  // Structured catalog files first: they carry the full list with
-  // categories/descriptions that a README table usually truncates.
-  const structured: { file: string; parse: typeof parseCatalogCsv }[] = [
-    { file: "catalog.csv", parse: parseCatalogCsv },
-    { file: "skills_index.json", parse: parseSkillsIndexJson },
-  ];
-  for (const { file, parse } of structured) {
-    const res = await fetch(
-      `https://raw.githubusercontent.com/${owner}/${repo}/${branch}/${file}`,
-      { headers: { "User-Agent": "muse-skills-panel" } },
+  for (const branch of branches) {
+    // Structured catalog files first: they carry the full list with
+    // categories/descriptions that a README table usually truncates.
+    const structured: { file: string; parse: typeof parseCatalogCsv }[] = [
+      { file: "catalog.csv", parse: parseCatalogCsv },
+      { file: "skills_index.json", parse: parseSkillsIndexJson },
+    ];
+    for (const { file, parse } of structured) {
+      const text = await fetchText(rawUrl(owner, repo, branch, file));
+      if (!text) continue;
+      const entries = parse(text, owner, repo, branch);
+      if (entries.length >= 3) {
+        return { kind: "list", name: repo, entries, sourceStars };
+      }
+    }
+
+    // In-repo skill index table (github/awesome-copilot).
+    const skillsTable = await fetchText(
+      rawUrl(owner, repo, branch, "docs/README.skills.md"),
     );
-    if (!res.ok) continue;
-    const entries = parse(await res.text(), owner, repo, branch);
-    if (entries.length >= 3)
-      return { kind: "list", name: repo, entries, sourceStars: api.stargazers_count ?? 0 };
-  }
+    if (skillsTable) {
+      const entries = parseSkillsTableMarkdown(skillsTable, owner, repo, branch);
+      if (entries.length >= 3) {
+        return { kind: "list", name: repo, entries, sourceStars };
+      }
+    }
 
-  let entries: CatalogDraft[] = [];
-  for (const file of ["README.zh-CN.md", "README.md", "readme.md"]) {
-    const res = await fetch(
-      `https://raw.githubusercontent.com/${owner}/${repo}/${branch}/${file}`,
-      { headers: { "User-Agent": "muse-skills-panel" } },
+    // Marketplace plugin bundles (anthropics/skills,
+    // anthropics/knowledge-work-plugins).
+    const marketplace = await fetchMarketplaceCatalog(
+      owner,
+      repo,
+      branch,
+      onProgress,
     );
-    if (!res.ok) continue;
-    const md = await res.text();
-    entries = parseCatalogMarkdown(md, owner, repo, branch);
-    if (entries.length >= 3) break;
+    if (marketplace.length >= 3) {
+      return { kind: "list", name: repo, entries: marketplace, sourceStars };
+    }
+
+    let entries: CatalogDraft[] = [];
+    for (const file of ["README.zh-CN.md", "README.md", "readme.md"]) {
+      const md = await fetchText(rawUrl(owner, repo, branch, file));
+      if (!md) continue;
+      entries = parseCatalogMarkdown(md, owner, repo, branch);
+      if (entries.length >= 3) break;
+    }
+    if (entries.length >= 3) {
+      entries = await resolveOfficialSkills(entries, onProgress);
+      return { kind: "list", name: repo, entries, sourceStars };
+    }
   }
 
-  if (entries.length >= 3) {
-    return { kind: "list", name: repo, entries, sourceStars: api.stargazers_count ?? 0 };
-  }
-  const stars = api.stargazers_count ?? 0;
   return {
     kind: "single",
     name: repo,
-    sourceStars: stars,
+    sourceStars,
     entries: [
       {
         fullName,
         repoName: repo,
         url: `https://github.com/${fullName}`,
-        starsText: formatStars(stars),
-        starsNum: stars,
-        description: (api.description ?? "").slice(0, 500),
+        starsText: sourceStars ? formatStars(sourceStars) : "",
+        starsNum: sourceStars,
+        description: repoDescription.slice(0, 500),
         category: "单个仓库",
         safety: "",
         safetyUrl: "",
@@ -766,12 +1240,15 @@ async function fetchSourceCatalog(
   };
 }
 
+// Returns the dedup keys this store touched (prior ∪ new
+// full_names) so the caller can re-pick representative rows for
+// exactly those groups.
 async function storeCatalog(
   ctx: Ctx,
   sourceId: number,
   entries: CatalogDraft[],
   onProgress?: ProgressFn,
-) {
+): Promise<string[]> {
   const db = ctx.db<typeof schema>();
   // Carry over what the panel already worked out and a resync would
   // otherwise wipe: Chinese descriptions (keyed by original text, so
@@ -868,6 +1345,10 @@ async function storeCatalog(
     // Let concurrent panel queries interleave between chunks.
     await new Promise((resolve) => setTimeout(resolve, 0));
   }
+  return [
+    ...prior.map((p) => p.fullName.toLowerCase()),
+    ...entries.map((e) => e.fullName.toLowerCase()),
+  ];
 }
 
 async function syncSourceById(
@@ -901,16 +1382,27 @@ async function syncSourceById(
       parsed.repo,
       onProgress,
     );
-    await storeCatalog(ctx, sourceId, entries, onProgress);
+    // A fetch that suddenly returns a fraction of the known catalog
+    // is a parse/rate-limit failure, not the source shrinking —
+    // keep the old entries instead of wiping the source to a stub.
+    if (source.entryCount >= 50 && entries.length < source.entryCount / 2) {
+      throw new Error(
+        `这次只拉到 ${entries.length} 条（原来 ${source.entryCount} 条），像是拉取或解析出了问题，旧目录已保留，稍后再同步。`,
+      );
+    }
+    const affectedKeys = await storeCatalog(ctx, sourceId, entries, onProgress);
     await onProgress("整理索引", entries.length, entries.length);
     await recomputeClaims(ctx);
+    await recomputePrimary(ctx, affectedKeys);
     await db
       .update(schema.sources)
       .set({
         kind,
         entryCount: entries.length,
-        starsNum: sourceStars,
-        starsCheckedAt: new Date(),
+        // sourceStars 0 means the API was rate-limited and the count
+        // is unknown — keep the stored one rather than zeroing it.
+        starsNum: sourceStars || source.starsNum,
+        starsCheckedAt: sourceStars ? new Date() : source.starsCheckedAt,
         lastSyncedAt: new Date(),
         syncError: null,
       })
@@ -1577,13 +2069,13 @@ async function translationState(ctx: Ctx): Promise<TranslationState> {
       sql`SELECT
             coalesce(SUM(desc_needs_zh), 0) AS total,
             coalesce(SUM(CASE WHEN desc_needs_zh = 1 AND description_zh <> '' THEN 1 ELSE 0 END), 0) AS done
-          FROM catalog_entries`,
+          FROM catalog_entries WHERE is_primary = 1`,
     ) as Promise<{ total: number; done: number }[]>,
     // Highest-starred first: the backlog eats the head of the
     // catalog users actually browse before the long tail.
     db.all(
       sql`SELECT description FROM catalog_entries
-          WHERE desc_needs_zh = 1 AND description_zh = ''
+          WHERE is_primary = 1 AND desc_needs_zh = 1 AND description_zh = ''
           GROUP BY description ORDER BY MAX(stars_num) DESC LIMIT 400`,
     ) as Promise<{ description: string }[]>,
     db
@@ -1614,7 +2106,7 @@ async function translationCounts(
       sql`SELECT
             coalesce(SUM(desc_needs_zh), 0) AS total,
             coalesce(SUM(CASE WHEN desc_needs_zh = 1 AND description_zh <> '' THEN 1 ELSE 0 END), 0) AS done
-          FROM catalog_entries`,
+          FROM catalog_entries WHERE is_primary = 1`,
     ) as Promise<{ total: number; done: number }[]>,
     db
       .select({ intro: schema.installedSkills.intro, introZh: schema.installedSkills.introZh })
@@ -1681,6 +2173,7 @@ async function dbStaleCatalogStars(ctx: Ctx) {
     .from(schema.catalogEntries)
     .where(
       and(
+        eq(schema.catalogEntries.isPrimary, 1),
         ne(schema.catalogEntries.starsText, ""),
         sql`${schema.catalogEntries.starsCheckedAt} IS NOT NULL AND ${schema.catalogEntries.starsCheckedAt} < ${staleBefore.getTime()}`,
         sql`instr(${schema.catalogEntries.url}, '/tree/') = 0`,
@@ -1772,6 +2265,7 @@ const panelResponse = z.object({
     custom: z.number(),
     system: z.number(),
     catalog: z.number(),
+    duplicatesMerged: z.number(),
     uninstalled: z.number(),
     want: z.number(),
     fitUninstalled: fitCountsSchema,
@@ -1833,6 +2327,7 @@ const itemSchema = z.object({
   sourceStars: z.number(),
   fit: z.enum(["fit", "caution", "unfit"]),
   fitReasons: z.array(z.string()),
+  alsoIn: z.array(z.string()),
 });
 
 export const Actions = {
@@ -1900,16 +2395,18 @@ export const Actions = {
       let tabs = aggregates.tabs;
       if (syncProgress) {
         const liveRows = (await db.all(
-          sql`SELECT COUNT(*) AS catalog,
-                     coalesce(SUM(installed_id IS NOT NULL), 0) AS claimed
+          sql`SELECT coalesce(SUM(is_primary), 0) AS catalog,
+                     coalesce(SUM(is_primary = 1 AND installed_id IS NOT NULL), 0) AS claimed,
+                     COUNT(*) - coalesce(SUM(is_primary), 0) AS duplicates
               FROM catalog_entries`,
-        )) as { catalog: number; claimed: number }[];
+        )) as { catalog: number; claimed: number; duplicates: number }[];
         const liveCatalog = liveRows[0]?.catalog ?? stats.catalog;
         const claimed = liveRows[0]?.claimed ?? 0;
         const unclaimedInstalled = Math.max(0, stats.installed - claimed);
         stats = {
           ...stats,
           catalog: liveCatalog,
+          duplicatesMerged: liveRows[0]?.duplicates ?? stats.duplicatesMerged,
           uninstalled: Math.max(0, liveCatalog - claimed),
         };
         tabs = {
@@ -2247,6 +2744,81 @@ export const Actions = {
     },
   }),
 
+  ensureQualitySources: defineAction({
+    description: "One-time addition of the five quality sources the user asked for (anthropics/skills, github/awesome-copilot, anthropics/knowledge-work-plugins, hesreallyhim/awesome-claude-code Skills section, VoltAgent/awesome-agent-skills); syncs each newly added source with progress, folds cross-source duplicates into one card each, and never re-adds one the user later removed.",
+    request: z.object({}),
+    response: z.object({
+      added: z.number(),
+      catalog: z.number(),
+      duplicatesMerged: z.number(),
+      errors: z.array(z.string()),
+    }),
+    async handler(ctx) {
+      // No owner guard, same rationale as ensureSources: post-submit
+      // system invocation, no input, only ever adds these five fixed
+      // sources, one-time via meta flag. Small sources first so they
+      // are on the shelf while VoltAgent's official-link resolution
+      // runs; each sync reports progress to the panel.
+      const db = ctx.db<typeof schema>();
+      const meta = await getMeta(ctx);
+      const errors: string[] = [];
+      let added = 0;
+      if (meta["quality_sources_added"] !== "1") {
+        let allPresent = true;
+        for (const quality of QUALITY_SOURCES) {
+          const [existing] = await db
+            .select()
+            .from(schema.sources)
+            .where(eq(schema.sources.url, quality.url));
+          if (existing) {
+            if (existing.entryCount === 0) {
+              const synced = await syncSourceById(ctx, existing.id);
+              if (!synced.ok) {
+                allPresent = false;
+                errors.push(`${quality.ownerRepo} 同步失败：${synced.error ?? ""}`);
+              }
+            }
+            continue;
+          }
+          const [inserted] = await db
+            .insert(schema.sources)
+            .values({
+              name: quality.name,
+              url: quality.url,
+              ownerRepo: quality.ownerRepo,
+              kind: "list",
+            })
+            .returning();
+          if (!inserted) {
+            allPresent = false;
+            errors.push(`${quality.ownerRepo} 添加失败。`);
+            continue;
+          }
+          const synced = await syncSourceById(ctx, inserted.id);
+          if (synced.ok) {
+            added += 1;
+          } else {
+            allPresent = false;
+            errors.push(`${quality.ownerRepo} 同步失败：${synced.error ?? ""}`);
+          }
+        }
+        if (allPresent) await setMeta(ctx, "quality_sources_added", "1");
+      }
+      // Full dedup re-pick once here (post-submit, not panel-open):
+      // rows stored before dedup existed get folded too.
+      await recomputePrimary(ctx);
+      await setMeta(ctx, "catalog_dedup_v1", "1");
+      const catalogRows = (await db.all(
+        sql`SELECT COUNT(*) AS raw, coalesce(SUM(is_primary), 0) AS primary_n
+            FROM catalog_entries`,
+      )) as { raw: number; primary_n: number }[];
+      const catalog = catalogRows[0]?.primary_n ?? 0;
+      const duplicatesMerged = (catalogRows[0]?.raw ?? 0) - catalog;
+      ctx.invalidateQueries();
+      return { added, catalog, duplicatesMerged, errors };
+    },
+  }),
+
   ensureMemorySources: defineAction({
     description: "One-time fill of installed skills' source repos from the user's memory / install records (only where the source link is still empty, labeled 来源：记忆/安装记录）, then resolves their GitHub stars.",
     request: z.object({}),
@@ -2334,7 +2906,7 @@ export const Actions = {
           kind: fetched.kind,
           entryCount: fetched.entries.length,
           starsNum: fetched.sourceStars,
-          starsCheckedAt: new Date(),
+          starsCheckedAt: fetched.sourceStars ? new Date() : null,
           lastSyncedAt: new Date(),
         })
         .returning();
@@ -2343,9 +2915,15 @@ export const Actions = {
         throw new Error("添加源失败。");
       }
       try {
-        await storeCatalog(ctx, inserted.id, fetched.entries, onProgress);
+        const affectedKeys = await storeCatalog(
+          ctx,
+          inserted.id,
+          fetched.entries,
+          onProgress,
+        );
         await onProgress("整理索引", fetched.entries.length, fetched.entries.length);
         await recomputeClaims(ctx);
+        await recomputePrimary(ctx, affectedKeys);
       } finally {
         await clearSyncProgress(ctx);
       }
@@ -2377,11 +2955,21 @@ export const Actions = {
     async handler(ctx, args) {
       guardOwner(ctx);
       const db = ctx.db<typeof schema>();
+      const removed = await db
+        .select({ fullName: schema.catalogEntries.fullName })
+        .from(schema.catalogEntries)
+        .where(eq(schema.catalogEntries.sourceId, args.id));
       await db
         .delete(schema.catalogEntries)
         .where(eq(schema.catalogEntries.sourceId, args.id));
       await db.delete(schema.sources).where(eq(schema.sources.id, args.id));
       await recomputeClaims(ctx);
+      // A duplicate listing in a remaining source becomes the
+      // representative once this source's row is gone.
+      await recomputePrimary(
+        ctx,
+        removed.map((r) => r.fullName.toLowerCase()),
+      );
       ctx.invalidateQueries();
       return { ok: true };
     },
@@ -2596,7 +3184,14 @@ export const Actions = {
       const sourceJobs = new Map<number, { owner: string; repo: string }>();
       const repoJobs = new Map<
         string,
-        { owner: string; repo: string; ids: number[]; starsNum: number; needsLookup: boolean }
+        {
+          owner: string;
+          repo: string;
+          ids: number[];
+          fullNames: string[];
+          starsNum: number;
+          needsLookup: boolean;
+        }
       >();
       for (const entry of entries) {
         const parsed = parseEntryUrl(entry.url);
@@ -2635,10 +3230,12 @@ export const Actions = {
             owner: parsed.owner,
             repo: parsed.repo,
             ids: [],
+            fullNames: [],
             starsNum: 0,
             needsLookup: false,
           };
           job.ids.push(entry.id);
+          job.fullNames.push(entry.fullName.toLowerCase());
           job.starsNum = Math.max(job.starsNum, entry.starsNum);
           if (!entry.starsText) job.needsLookup = true;
           repoJobs.set(key, job);
@@ -2704,6 +3301,8 @@ export const Actions = {
             break;
           }
           if (result.status === "ok") {
+            // Duplicate listings of the same skill in other sources
+            // share the count, so no source view shows a stale twin.
             await db
               .update(schema.catalogEntries)
               .set({
@@ -2711,7 +3310,15 @@ export const Actions = {
                 starsNum: result.stars,
                 starsCheckedAt: now,
               })
-              .where(inArray(schema.catalogEntries.id, job.ids));
+              .where(
+                or(
+                  inArray(schema.catalogEntries.id, job.ids),
+                  sql`lower(${schema.catalogEntries.fullName}) IN (${sql.join(
+                    [...new Set(job.fullNames)].map((k) => sql`${k}`),
+                    sql`, `,
+                  )})`,
+                ),
+              );
             for (const id of job.ids) {
               entryUpdates.push({
                 id,
@@ -2725,7 +3332,15 @@ export const Actions = {
             await db
               .update(schema.catalogEntries)
               .set({ starsCheckedAt: now })
-              .where(inArray(schema.catalogEntries.id, job.ids));
+              .where(
+                or(
+                  inArray(schema.catalogEntries.id, job.ids),
+                  sql`lower(${schema.catalogEntries.fullName}) IN (${sql.join(
+                    [...new Set(job.fullNames)].map((k) => sql`${k}`),
+                    sql`, `,
+                  )})`,
+                ),
+              );
             for (const id of job.ids) {
               entryUpdates.push({
                 id,
@@ -2930,6 +3545,10 @@ export const Actions = {
         const r = await syncSourceById(ctx, s.id);
         if (r.ok) synced += 1;
       }
+      // Daily safety pass for cross-source dedup representatives
+      // (incremental re-picks on sync cover the normal path).
+      await recomputePrimary(ctx);
+      await setMeta(ctx, "catalog_dedup_v1", "1");
       // Expired cached star counts refresh in the background too:
       // standalone catalog repos checked over 7 days ago, oldest
       // first, bounded per run (the rest refresh on view).

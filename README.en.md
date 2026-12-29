@@ -4,19 +4,19 @@
 
 Installed a hundred Skills in Muse and want to see what else is out there? This skill puts your **installed** and **not-yet-installed** skills on a single panel: what you have, what you don't, what fits Muse, and what you want to install next — all at a glance.
 
-**Ships with the original production source; on install, the model copies it byte for byte and builds it**: `space/` is the original source of the live Skill Market panel (React client + 21 Space server actions + database migrations), with a checksum manifest. Installing is not a one-click import of a ready-made panel: on first use, Muse (the model) reads the `space/` source, copies it byte for byte (except for three whitelisted items — see SKILL.md), and builds it into a Space through the Muse platform. **This takes time — usually a few minutes, depending on the actual build — it is not instant.** The upside is that every user gets exactly the same panel as the original; the only differences are each user's own installed list and catalog numbers.
+**Ships with the original production source; on install, the model copies it byte for byte and builds it**: `space/` is the original source of the live Skill Market panel (React client + 22 Space server actions + database migrations), with a checksum manifest. Installing is not a one-click import of a ready-made panel: on first use, Muse (the model) reads the `space/` source, copies it byte for byte (except for three whitelisted items — see SKILL.md), and builds it into a Space through the Muse platform. **This takes time — usually a few minutes, depending on the actual build — it is not instant.** The upside is that every user gets exactly the same panel as the original; the only differences are each user's own installed list and catalog numbers.
 
 **Catalog ingestion finishes during the build, before delivery**: the first build does more than copy source and create the Space — before delivery it also syncs the five default sources into the database, roughly 70,000 entries, and only delivers once ingestion is complete (any source that fails to fetch is labeled as such). So the first time you open the panel it is already at the ~70k scale; **ingestion does not start after you open it**. "Progressive" only means that if you open the panel mid-build/mid-ingestion, you can already see the portion ingested so far plus a progress indicator at the top; it does not mean that after a normal delivery you still have to wait for background backfilling.
 
 ## What it does
 
 - 📦 **Installed inventory**: read-only scan of system and custom skill directories, parsing every SKILL.md, with installed and not-installed kept separate
-- 🌐 **Five-source catalog**: full-table ingestion of five public catalog sources (including the Composio list and the agent-skills-hub public index), ~70,000 entries, server-side pagination so it stays fast; paste a GitHub link to add a new source
+- 🌐 **Ten-source catalog**: full-table ingestion of ten public catalog sources (the original five plus five quality sources: anthropics/skills, github/awesome-copilot, anthropics/knowledge-work-plugins, hesreallyhim/awesome-claude-code, VoltAgent/awesome-agent-skills; cross-source duplicates merged by name/link) (including the Composio list and the agent-skills-hub public index), ~70,000 entries, server-side pagination so it stays fast; paste a GitHub link to add a new source
 - 🚦 **Muse fit badges**: Good fit (green) / Caution (yellow) / Not a fit (red), screened by whether it has documentation, whether it can run in the cloud, whether its license allows commercial use, and its safety rating — open a card to see the reasoning
 - 🔎 **Search and filters**: search by name/purpose/category with suggestions; filter by category/source/fit/stars; four tabs — All / Installed / Not installed / Want to install; categories and badges are in Chinese
 - ⭐ **Want-to-install list**: mark not-installed skills as "want", add notes, and copy an install request to send to Muse in one click; for installed skills, copy a usage example
 - 🔄 **Stays up to date**: re-inventory + source sync without wiping your want list or notes; incremental updates stay smooth
-- ⚡ **Ingestion during the build**: the five sources are synced in before delivery (~70,000 entries), so the first open is already the full catalog; "progressive" only refers to seeing partial results and progress if you open it mid-way
+- ⚡ **Ingestion during the build**: the ten sources are synced in before delivery (~70,000 entries), so the first open is already the full catalog; "progressive" only refers to seeing partial results and progress if you open it mid-way
 
 ## Install, build, and ingestion (how it actually works)
 
@@ -73,12 +73,12 @@ Once installed, say "打开技能集市" (Open the Skill Market): the first time
 
 Adding a new source: paste a GitHub repository link in the panel's source manager. List repositories with `catalog.csv` or `skills_index.json` are ingested as a full table, ordinary list repositories are parsed from their README, and a single-skill repository contributes itself.
 
-## Five sources and the large catalog (server-side pagination)
+## Ten sources and the large catalog (server-side pagination)
 
-The five default sources: awesome-claude-video-skills, awesome-muse-skills, agentic-awesome-skills, ComposioHQ/awesome-claude-skills, and the zhuyansen/agent-skills-hub public index. With a catalog at the ~70k scale, **all queries run on the server**: search/filter/sort/pagination happen in server-side SQL and the frontend only fetches the current page (60 entries); category/fit/tab counts are pre-aggregated and cached on the server; source data, Chinese translations, and star counts are cached server-side and refreshed in the background when stale. However large the sources grow, the frontend load stays the same.
+The ten default sources: awesome-claude-video-skills, awesome-muse-skills, agentic-awesome-skills, ComposioHQ/awesome-claude-skills, and the zhuyansen/agent-skills-hub public index, plus five quality sources — anthropics/skills, github/awesome-copilot, anthropics/knowledge-work-plugins, hesreallyhim/awesome-claude-code (Skills section only), and VoltAgent/awesome-agent-skills; cross-source duplicates are merged by name/link and details show multiple sources. There is also a local list, references/x-hot-skills.md / .json (82 deduplicated X-popular skills, not individually install-tested; audit before installing). With a catalog at the ~70k scale, **all queries run on the server**: search/filter/sort/pagination happen in server-side SQL and the frontend only fetches the current page (60 entries); category/fit/tab counts are pre-aggregated and cached on the server; source data, Chinese translations, and star counts are cached server-side and refreshed in the background when stale. However large the sources grow, the frontend load stays the same.
 
 - **agent-skills-hub only includes the official public index (≥5 stars, ~61,800 entries)**, with stars/category/safety ratings/Chinese search terms; its full catalog (~267,000 entries) lives in the site's database, and its NOTICE states it is not licensed for redistribution, so this project does not scrape the full catalog. The source is labeled "公开索引 · ≥5星" (public index · ≥5 stars).
-- **Ingestion shows progress (visible if you open mid-way)**: on first build, the five default sources finish syncing during build delivery, so opening shows ~70,000 entries; when adding/syncing a source, ingestion is chunked and each source goes live as soon as it finishes. "Progressive" only means that if you open the panel before ingestion ends, you can see entries already ingested, live counts, and overall progress at the top plus per-source progress (ingested/total); during ingestion the panel uses a read-only fast path (cached counts + live totals) so it is not blocked by ingestion, and load failures retry automatically with a hint that ingestion may be in progress.
+- **Ingestion shows progress (visible if you open mid-way)**: on first build, the ten default sources finish syncing during build delivery, so opening shows ~70,000 entries; when adding/syncing a source, ingestion is chunked and each source goes live as soon as it finishes. "Progressive" only means that if you open the panel before ingestion ends, you can see entries already ingested, live counts, and overall progress at the top plus per-source progress (ingested/total); during ingestion the panel uses a read-only fast path (cached counts + live totals) so it is not blocked by ingestion, and load failures retry automatically with a hint that ingestion may be in progress.
 - **Filter counts follow your current selections**: every option count in the category/source/fit drawers is recomputed against the current tab, search term, and the other two selected filters — the number shown is exactly what you get when you tap it; options with 0 entries are hidden, and the category total only counts categories that still have entries after filtering.
 
 ## Installed-skill stars and source backfill
@@ -144,14 +144,16 @@ muse-skill-market/
 │   └── screenshot-mobile.png   # Panel screenshot, mobile (original live panel, sanitized)
 ├── space/                      # Original production source: on install the model copies it byte for byte and builds the Space (first build takes time)
 │   ├── client/                 # React frontend (App.tsx / theme.css)
-│   ├── server/src/             # Space server actions (21) + empty seed seed.ts
-│   ├── drizzle/                # Database migrations 0001-0009
+│   ├── server/src/             # Space server actions (22) + empty seed seed.ts
+│   ├── drizzle/                # Database migrations 0001-0010
 │   ├── CHECKSUMS.sha256        # Byte-for-byte checksum manifest
 │   └── README.md               # Import notes
 ├── scripts/
 │   └── inventory.py            # Inventory script: installed + cache first, five sources complete the catalog in parallel, zero dependencies
 └── references/
-    ├── sources.json            # The five default sources
+    ├── sources.json            # Five default sources for the inventory script (panel defaults to ten, see above)
+    ├── x-hot-skills.md         # Local list of X-popular skills (82 entries, link list)
+    ├── x-hot-skills.json       # Same list, structured
     ├── category-zh.json        # Chinese category mapping
     └── fit-rules.md            # Fit-badge decision rules
 ```

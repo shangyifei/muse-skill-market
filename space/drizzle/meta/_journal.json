@@ -64,6 +64,13 @@
       "when": 1798570377477,
       "tag": "0009_catalog_list_covering_index",
       "breakpoints": true
+    },
+    {
+      "idx": 9,
+      "version": "6",
+      "when": 1798571464399,
+      "tag": "0010_catalog_dedup_primary",
+      "breakpoints": true
     }
   ]
 }
