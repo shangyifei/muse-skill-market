@@ -93,6 +93,38 @@ const QUALITY_SOURCES = [
   },
 ];
 
+// The ten default sources, grouped by the one-time flag that records
+// "this group was already offered to the panel" — a group whose flag
+// is set is never re-added, so a source the user removed stays
+// removed. ensureDefaultSources imports whichever of these are
+// missing/empty in the background (parallel fetch, serial store,
+// progressive shelf) instead of the old serial ensure* chain that
+// kept a fresh panel waiting ~4 minutes for all ten.
+const DEFAULT_SOURCE_GROUPS: {
+  flag: string;
+  onlyWhenEmpty?: boolean;
+  sources: { url: string; ownerRepo: string; name: string }[];
+}[] = [
+  {
+    flag: "default_source_added",
+    // The original default only ever seeds an empty panel; if other
+    // sources exist and this one is gone, the user removed it.
+    onlyWhenEmpty: true,
+    sources: [
+      {
+        url: DEFAULT_SOURCE_URL,
+        ownerRepo: "zhuyansen/awesome-claude-video-skills",
+        name: DEFAULT_SOURCE_NAME,
+      },
+    ],
+  },
+  { flag: "extra_sources_added", sources: EXTRA_SOURCES },
+  { flag: "big_sources_added", sources: BIG_SOURCES },
+  { flag: "quality_sources_added", sources: QUALITY_SOURCES },
+];
+
+const ALL_DEFAULT_SOURCES = DEFAULT_SOURCE_GROUPS.flatMap((g) => g.sources);
+
 // Installed custom skills whose source repo GitHub same-name search
 // cannot determine, but whose provenance the installing user's own
 // memory / install records / the skill's own files do record.
@@ -332,6 +364,49 @@ function syncProgressWriter(ctx: Ctx, ownerRepo: string): ProgressFn {
 
 async function clearSyncProgress(ctx: Ctx) {
   await setMeta(ctx, "sync_progress", "");
+}
+
+// Background bootstrap of the ten default sources: all missing/empty
+// sources fetch in parallel and store one at a time as each fetch
+// lands （先入完的先上架）, while the panel is already usable. Progress
+// lives in panel_meta like sync_progress, but per source, so the
+// panel can show 已上架 X/10 plus what is still 拉取中/入库中.
+type BootstrapSourceState = {
+  ownerRepo: string;
+  state: "waiting" | "fetching" | "storing" | "done" | "failed";
+  phase: string;
+  done: number;
+  total: number;
+  count: number;
+  error: string;
+};
+
+type BootstrapProgress = {
+  token: string;
+  startedAt: string;
+  updatedAt: string;
+  sources: BootstrapSourceState[];
+};
+
+async function readBootstrapProgress(
+  ctx: Ctx,
+  knownMeta?: Record<string, string>,
+): Promise<BootstrapProgress | null> {
+  const meta = knownMeta ?? (await getMeta(ctx));
+  const raw = meta["bootstrap_progress"];
+  if (!raw) return null;
+  try {
+    const parsed = JSON.parse(raw) as BootstrapProgress;
+    // updatedAt is a heartbeat (rewritten as progress advances); a
+    // bootstrap silent for 5 minutes is dead, not slow — the longest
+    // quiet stretch is the hub index download, well under that.
+    if (Date.now() - new Date(parsed.updatedAt).getTime() > 5 * 60_000) {
+      return null;
+    }
+    return parsed;
+  } catch {
+    return null;
+  }
 }
 
 function parseStars(text: string): number {
@@ -1351,6 +1426,52 @@ async function storeCatalog(
   ];
 }
 
+// Store one fetched catalog and make it shelf-ready: chunked insert,
+// installed claims, cross-source dedup representative, source row.
+// Shared by single-source sync and the background bootstrap (which
+// fetches in parallel but stores through here one source at a time,
+// so claims/primary recomputes never race each other).
+async function storeFetchedCatalog(
+  ctx: Ctx,
+  source: {
+    id: number;
+    entryCount: number;
+    starsNum: number;
+    starsCheckedAt: Date | null;
+  },
+  fetched: Awaited<ReturnType<typeof fetchSourceCatalog>>,
+  onProgress?: ProgressFn,
+): Promise<number> {
+  const db = ctx.db<typeof schema>();
+  const { kind, entries, sourceStars } = fetched;
+  // A fetch that suddenly returns a fraction of the known catalog
+  // is a parse/rate-limit failure, not the source shrinking —
+  // keep the old entries instead of wiping the source to a stub.
+  if (source.entryCount >= 50 && entries.length < source.entryCount / 2) {
+    throw new Error(
+      `这次只拉到 ${entries.length} 条（原来 ${source.entryCount} 条），像是拉取或解析出了问题，旧目录已保留，稍后再同步。`,
+    );
+  }
+  const affectedKeys = await storeCatalog(ctx, source.id, entries, onProgress);
+  await onProgress?.("整理索引", entries.length, entries.length);
+  await recomputeClaims(ctx);
+  await recomputePrimary(ctx, affectedKeys);
+  await db
+    .update(schema.sources)
+    .set({
+      kind,
+      entryCount: entries.length,
+      // sourceStars 0 means the API was rate-limited and the count
+      // is unknown — keep the stored one rather than zeroing it.
+      starsNum: sourceStars || source.starsNum,
+      starsCheckedAt: sourceStars ? new Date() : source.starsCheckedAt,
+      lastSyncedAt: new Date(),
+      syncError: null,
+    })
+    .where(eq(schema.sources.id, source.id));
+  return entries.length;
+}
+
 async function syncSourceById(
   ctx: Ctx,
   sourceId: number,
@@ -1365,7 +1486,16 @@ async function syncSourceById(
   if (!parsed) return { ok: false, count: 0, error: "源链接无法解析。" };
   // One catalog sync at a time: a 61k-entry import and another sync
   // interleaving delete/insert chunks (and progress writes) would
-  // corrupt each other's progress and claims recompute.
+  // corrupt each other's progress and claims recompute. The
+  // background bootstrap counts as a sync here too.
+  const bootstrap = await readBootstrapProgress(ctx);
+  if (bootstrap) {
+    return {
+      ok: false,
+      count: source.entryCount,
+      error: "默认源正在后台入库，等它完成再同步这个源。",
+    };
+  }
   const active = await readSyncProgress(ctx);
   if (active) {
     return {
@@ -1377,38 +1507,10 @@ async function syncSourceById(
   const onProgress = syncProgressWriter(ctx, source.ownerRepo);
   try {
     await onProgress("拉取目录", 0, 0);
-    const { kind, entries, sourceStars } = await fetchSourceCatalog(
-      parsed.owner,
-      parsed.repo,
-      onProgress,
-    );
-    // A fetch that suddenly returns a fraction of the known catalog
-    // is a parse/rate-limit failure, not the source shrinking —
-    // keep the old entries instead of wiping the source to a stub.
-    if (source.entryCount >= 50 && entries.length < source.entryCount / 2) {
-      throw new Error(
-        `这次只拉到 ${entries.length} 条（原来 ${source.entryCount} 条），像是拉取或解析出了问题，旧目录已保留，稍后再同步。`,
-      );
-    }
-    const affectedKeys = await storeCatalog(ctx, sourceId, entries, onProgress);
-    await onProgress("整理索引", entries.length, entries.length);
-    await recomputeClaims(ctx);
-    await recomputePrimary(ctx, affectedKeys);
-    await db
-      .update(schema.sources)
-      .set({
-        kind,
-        entryCount: entries.length,
-        // sourceStars 0 means the API was rate-limited and the count
-        // is unknown — keep the stored one rather than zeroing it.
-        starsNum: sourceStars || source.starsNum,
-        starsCheckedAt: sourceStars ? new Date() : source.starsCheckedAt,
-        lastSyncedAt: new Date(),
-        syncError: null,
-      })
-      .where(eq(schema.sources.id, sourceId));
+    const fetched = await fetchSourceCatalog(parsed.owner, parsed.repo, onProgress);
+    const count = await storeFetchedCatalog(ctx, source, fetched, onProgress);
     await clearSyncProgress(ctx);
-    return { ok: true, count: entries.length, error: null };
+    return { ok: true, count, error: null };
   } catch (e) {
     const message = e instanceof Error ? e.message : "同步失败。";
     await db
@@ -1417,6 +1519,359 @@ async function syncSourceById(
       .where(eq(schema.sources.id, sourceId));
     await clearSyncProgress(ctx);
     return { ok: false, count: source.entryCount, error: message };
+  }
+}
+
+// Build-time installed-skills snapshot, inserted once when the
+// installed table is empty. Local and fast — the panel shows the
+// installed list immediately while catalog sources import behind it.
+async function seedInstalledIfEmpty(ctx: Ctx): Promise<boolean> {
+  const db = ctx.db<typeof schema>();
+  const existing = await db.select().from(schema.installedSkills).limit(1);
+  if (existing.length) return false;
+  const skills = SEED_INVENTORY.skills.map((s) => ({
+    name: s.name,
+    folder: s.folder,
+    source_type: s.source_type as "custom" | "system",
+    category: s.category ?? "",
+    intro: s.intro ?? "",
+    intro_zh: s.intro_zh ?? "",
+    source_url: s.source_url ?? "",
+    source_origin: "" as const,
+    health: s.health ?? "green",
+    health_reasons: [...(s.health_reasons ?? [])],
+    skill_md_bytes: s.skill_md_bytes ?? 0,
+    has_scripts: !!s.has_scripts,
+    has_references: !!s.has_references,
+    has_templates: !!s.has_templates,
+    mentions_key_or_payment: !!s.mentions_key_or_payment,
+    call_example: s.call_example ?? "",
+  }));
+  await replaceInstalled(ctx, skills);
+  await setMeta(ctx, "last_inventory_at", SEED_INVENTORY.generated_at);
+  await setMeta(ctx, "overlap", JSON.stringify(SEED_INVENTORY.overlap_candidates));
+  await setMeta(ctx, "extras", JSON.stringify(SEED_INVENTORY.extras));
+  await setMeta(ctx, "inventory_status", "idle");
+  return true;
+}
+
+// Background import of the default sources (see DEFAULT_SOURCE_GROUPS).
+// The panel is delivered first; this runs post-submit (and again from
+// the panel itself if it opens before the post-submit run lands, or
+// after a killed run). Every missing/empty default source fetches in
+// parallel — hub's 54MB index and VoltAgent's official-link
+// resolution no longer queue behind the small sources — and each
+// finished fetch stores immediately through a serial queue, so
+// sources hit the shelf one by one （先入完的先上架） with dedup/claims
+// already applied. Group flags are set once every source in the
+// group has been attempted: a failed source stays as a row with its
+// sync error for manual 同步 retry, and a source the user later
+// removes is never re-added (force=true is the owner's explicit
+// 恢复缺失的默认源， which re-adds missing ones).
+async function runDefaultSourcesBootstrap(
+  ctx: Ctx,
+  force: boolean,
+): Promise<{
+  ok: boolean;
+  alreadyRunning: boolean;
+  total: number;
+  done: number;
+  failed: number;
+  catalog: number;
+  errors: string[];
+}> {
+  const db = ctx.db<typeof schema>();
+  const catalogCount = async () => {
+    const rows = (await db.all(
+      sql`SELECT coalesce(SUM(is_primary), 0) AS n FROM catalog_entries`,
+    )) as { n: number }[];
+    return rows[0]?.n ?? 0;
+  };
+  if (await readBootstrapProgress(ctx)) {
+    return {
+      ok: false,
+      alreadyRunning: true,
+      total: 0,
+      done: 0,
+      failed: 0,
+      catalog: await catalogCount(),
+      errors: [],
+    };
+  }
+  if (await readSyncProgress(ctx)) {
+    // A manual sync is mid-import; don't interleave stores with it.
+    // bootstrapNeeded stays true, so the next panel open / post-submit
+    // retries once the sync finishes.
+    return {
+      ok: false,
+      alreadyRunning: true,
+      total: 0,
+      done: 0,
+      failed: 0,
+      catalog: await catalogCount(),
+      errors: [],
+    };
+  }
+
+  const meta = await getMeta(ctx);
+  const sourceRows = await db.select().from(schema.sources);
+  const byUrl = new Map(sourceRows.map((s) => [s.url, s]));
+  const installedRows = await db
+    .select({ id: schema.installedSkills.id })
+    .from(schema.installedSkills)
+    .limit(1);
+  const otherGroupsOffered = DEFAULT_SOURCE_GROUPS.some(
+    (g) => !g.onlyWhenEmpty && meta[g.flag] === "1",
+  );
+
+  type PlanItem = {
+    def: (typeof ALL_DEFAULT_SOURCES)[number];
+    existing: (typeof sourceRows)[number] | null;
+    action: "done" | "sync" | "add" | "skip";
+  };
+  const plan: PlanItem[] = [];
+  const attemptedFlags: string[] = [];
+  for (const group of DEFAULT_SOURCE_GROUPS) {
+    const offered = meta[group.flag] === "1";
+    if (offered && !force) {
+      // Already offered once: whatever is missing was removed by
+      // the user and stays removed.
+      for (const def of group.sources) {
+        plan.push({ def, existing: byUrl.get(def.url) ?? null, action: "skip" });
+      }
+      continue;
+    }
+    attemptedFlags.push(group.flag);
+    for (const def of group.sources) {
+      const existing = byUrl.get(def.url) ?? null;
+      if (existing) {
+        plan.push({
+          def,
+          existing,
+          action: existing.entryCount === 0 ? "sync" : "done",
+        });
+      } else if (
+        group.onlyWhenEmpty &&
+        !force &&
+        (sourceRows.length > 0 || (otherGroupsOffered && installedRows.length > 0))
+      ) {
+        // Other sources exist (or existed and were all removed):
+        // the original default was removed, not pending.
+        plan.push({ def, existing: null, action: "skip" });
+      } else {
+        plan.push({ def, existing: null, action: "add" });
+      }
+    }
+  }
+  const pending = plan.filter((p) => p.action === "sync" || p.action === "add");
+  const needSeed = installedRows.length === 0;
+  const needMemory = meta["memory_sources_seeded"] !== "1";
+  // Progress counts every default source on the shelf or heading
+  // there （已上架 8/10 while two import), not just this run's batch;
+  // only a removed-and-not-restoring source is excluded.
+  const visible = plan.filter((p) => p.action !== "skip" || p.existing !== null);
+  const isDone = (p: PlanItem) =>
+    p.action === "done" || (p.action === "skip" && p.existing !== null);
+  const doneCount = () => visible.filter(isDone).length;
+
+  if (!pending.length && !needSeed && !needMemory) {
+    // Everything already on the shelf (the usual post-submit run on
+    // an established panel): just record that the groups were
+    // offered, no progress banner, no fetches.
+    for (const flag of attemptedFlags) await setMeta(ctx, flag, "1");
+    return {
+      ok: true,
+      alreadyRunning: false,
+      total: visible.length,
+      done: doneCount(),
+      failed: 0,
+      catalog: await catalogCount(),
+      errors: [],
+    };
+  }
+
+  const progress: BootstrapProgress = {
+    token: crypto.randomUUID(),
+    startedAt: new Date().toISOString(),
+    updatedAt: new Date().toISOString(),
+    sources: visible.map((p) => ({
+      ownerRepo: p.def.ownerRepo,
+      state: isDone(p) ? "done" : "waiting",
+      phase: isDone(p) ? "已上架" : "等待入库",
+      done: 0,
+      total: 0,
+      count: p.existing?.entryCount ?? 0,
+      error: "",
+    })),
+  };
+  const stateByRepo = new Map(progress.sources.map((s) => [s.ownerRepo, s]));
+  // Atomic claim: only one bootstrap runs at a time, even when the
+  // post-submit invocation and a panel-open trigger race. A stale
+  // leftover (dead run) is cleared first so the claim can land.
+  const rawExisting = meta["bootstrap_progress"];
+  if (rawExisting) await setMeta(ctx, "bootstrap_progress", "");
+  const claimed = (await db.all(
+    sql`INSERT INTO panel_meta (meta_key, value) VALUES ('bootstrap_progress', ${JSON.stringify(progress)})
+        ON CONFLICT(meta_key) DO UPDATE SET value = excluded.value
+        WHERE panel_meta.value = '' RETURNING value`,
+  )) as { value: string }[];
+  if (!claimed.length) {
+    return {
+      ok: false,
+      alreadyRunning: true,
+      total: visible.length,
+      done: doneCount(),
+      failed: 0,
+      catalog: await catalogCount(),
+      errors: [],
+    };
+  }
+
+  let lastWrite = 0;
+  const writeProgress = async (forceWrite = false) => {
+    const now = Date.now();
+    if (!forceWrite && now - lastWrite < 700) return;
+    lastWrite = now;
+    progress.updatedAt = new Date().toISOString();
+    await setMeta(ctx, "bootstrap_progress", JSON.stringify(progress));
+  };
+  const errors: string[] = [];
+  try {
+    await seedInstalledIfEmpty(ctx);
+    // Source rows up front: 源管理 lists all ten immediately, each
+    // showing its own 拉取中/入库中 state, instead of sources popping
+    // in one by one as their turn comes.
+    for (const item of pending) {
+      if (item.action !== "add") continue;
+      const inserted = await db
+        .insert(schema.sources)
+        .values({
+          name: item.def.name,
+          url: item.def.url,
+          ownerRepo: item.def.ownerRepo,
+          kind: "list",
+        })
+        .onConflictDoNothing()
+        .returning();
+      item.existing =
+        inserted[0] ??
+        (await db
+          .select()
+          .from(schema.sources)
+          .where(eq(schema.sources.url, item.def.url)))[0] ??
+        null;
+    }
+    await writeProgress(true);
+
+    // Parallel fetch, serial store: fetching is network-bound (hub
+    // index download, VoltAgent link resolution, README pulls), so
+    // all pending sources fetch at once; storing is DB-bound and
+    // recomputes claims/dedup, so stores queue one at a time in
+    // fetch-completion order.
+    let storeChain: Promise<void> = Promise.resolve();
+    const tasks = pending.map((item) =>
+      (async () => {
+        const state = stateByRepo.get(item.def.ownerRepo);
+        const source = item.existing;
+        if (!state || !source) return;
+        const parsed = parseGithubUrl(item.def.url);
+        if (!parsed) {
+          state.state = "failed";
+          state.error = "源链接无法解析。";
+          errors.push(`${item.def.ownerRepo} 同步失败：源链接无法解析。`);
+          await writeProgress(true);
+          return;
+        }
+        const onProgress: ProgressFn = async (phase, done, total) => {
+          state.state =
+            phase === "入库" || phase === "整理索引" ? "storing" : "fetching";
+          state.phase = phase;
+          state.done = done;
+          state.total = total;
+          await writeProgress();
+        };
+        let fetched: Awaited<ReturnType<typeof fetchSourceCatalog>>;
+        try {
+          state.state = "fetching";
+          state.phase = "拉取目录";
+          await writeProgress(true);
+          fetched = await fetchSourceCatalog(parsed.owner, parsed.repo, onProgress);
+        } catch (e) {
+          const message = e instanceof Error ? e.message : "同步失败。";
+          state.state = "failed";
+          state.error = message;
+          errors.push(`${item.def.ownerRepo} 同步失败：${message}`);
+          await db
+            .update(schema.sources)
+            .set({ syncError: message })
+            .where(eq(schema.sources.id, source.id));
+          await writeProgress(true);
+          return;
+        }
+        const storeTask = storeChain.then(async () => {
+          try {
+            state.state = "storing";
+            state.phase = "入库";
+            state.done = 0;
+            state.total = fetched.entries.length;
+            await writeProgress(true);
+            const count = await storeFetchedCatalog(ctx, source, fetched, onProgress);
+            state.state = "done";
+            state.phase = "已上架";
+            state.count = count;
+            state.done = count;
+            state.total = count;
+            item.action = "done";
+          } catch (e) {
+            const message = e instanceof Error ? e.message : "同步失败。";
+            state.state = "failed";
+            state.error = message;
+            errors.push(`${item.def.ownerRepo} 同步失败：${message}`);
+            await db
+              .update(schema.sources)
+              .set({ syncError: message })
+              .where(eq(schema.sources.id, source.id));
+          }
+          await writeProgress(true);
+        });
+        storeChain = storeTask.catch(() => {});
+        await storeTask;
+      })(),
+    );
+    await Promise.all(tasks);
+
+    // Safety pass: incremental re-picks during each store already
+    // folded duplicates; one full pass catches any group whose
+    // representative changed across sources landing out of order.
+    await recomputePrimary(ctx);
+    await setMeta(ctx, "catalog_dedup_v1", "1");
+    await applyMemorySources(ctx);
+    for (const flag of attemptedFlags) await setMeta(ctx, flag, "1");
+    await bumpDataVersion(ctx);
+    const failed = progress.sources.filter((s) => s.state === "failed").length;
+    return {
+      ok: failed === 0,
+      alreadyRunning: false,
+      total: visible.length,
+      done: progress.sources.filter((s) => s.state === "done").length,
+      failed,
+      catalog: await catalogCount(),
+      errors,
+    };
+  } finally {
+    // Clear only our own progress (a stale-takeover run may own the
+    // slot by now if this run somehow went silent for 5+ minutes).
+    const current = await getMeta(ctx);
+    try {
+      const parsed = JSON.parse(current["bootstrap_progress"] ?? "") as {
+        token?: string;
+      };
+      if (parsed.token === progress.token) {
+        await setMeta(ctx, "bootstrap_progress", "");
+      }
+    } catch {
+      // already cleared
+    }
   }
 }
 
@@ -2303,6 +2758,37 @@ const panelResponse = z.object({
         startedAt: z.string(),
       })
       .nullable(),
+    // Background default-source bootstrap: per-source state while
+    // the ten default sources fetch in parallel and land one by
+    // one. Null when not running.
+    bootstrap: z
+      .object({
+        startedAt: z.string(),
+        total: z.number(),
+        done: z.number(),
+        failed: z.number(),
+        sources: z.array(
+          z.object({
+            ownerRepo: z.string(),
+            state: z.enum(["waiting", "fetching", "storing", "done", "failed"]),
+            phase: z.string(),
+            done: z.number(),
+            total: z.number(),
+            count: z.number(),
+            error: z.string(),
+          }),
+        ),
+      })
+      .nullable(),
+    // True when default sources still need their first import (or
+    // the installed seed / memory-source fill never landed) and no
+    // bootstrap is running yet — the panel fires
+    // ensureDefaultSources once on open so a fresh panel starts
+    // importing immediately instead of waiting on post-submit.
+    bootstrapNeeded: z.boolean(),
+    // Default sources not currently in the panel (removed, or not
+    // yet added): drives the owner's 恢复缺失的默认源 button.
+    missingDefaultSources: z.array(z.string()),
   }),
 });
 
@@ -2344,6 +2830,8 @@ export const Actions = {
       const meta = await getMeta(ctx);
       await ensureCatalogIndex(ctx, meta);
       const syncProgress = await readSyncProgress(ctx, meta);
+      const bootstrapProgress = await readBootstrapProgress(ctx, meta);
+      const importing = !!syncProgress || !!bootstrapProgress;
       const db = ctx.db<typeof schema>();
       const [sourceRows, installedRows, aggregates, translation] =
         await Promise.all([
@@ -2351,7 +2839,7 @@ export const Actions = {
           db
             .select({ folder: schema.installedSkills.folder })
             .from(schema.installedSkills),
-          getAggregates(ctx, { serveStale: !!syncProgress, meta }),
+          getAggregates(ctx, { serveStale: importing, meta }),
           translationCounts(ctx),
         ]);
       let overlap: { topic: string; skills: string[] }[] = [];
@@ -2393,7 +2881,7 @@ export const Actions = {
       // during a sync.
       let stats = aggregates.stats;
       let tabs = aggregates.tabs;
-      if (syncProgress) {
+      if (importing) {
         const liveRows = (await db.all(
           sql`SELECT coalesce(SUM(is_primary), 0) AS catalog,
                      coalesce(SUM(is_primary = 1 AND installed_id IS NOT NULL), 0) AS claimed,
@@ -2415,6 +2903,26 @@ export const Actions = {
           uninstalled: { ...tabs.uninstalled, count: stats.uninstalled },
         };
       }
+      const bootstrapByRepo = new Map(
+        (bootstrapProgress?.sources ?? []).map((s) => [s.ownerRepo, s]),
+      );
+      const sourceByUrl = new Map(sourceRows.map((s) => [s.url, s]));
+      // Mirror of the bootstrap plan's need-work check, read-only:
+      // a not-yet-offered group with a missing/empty source, an
+      // unseeded installed list, or the memory-source fill pending.
+      const bootstrapNeeded =
+        !bootstrapProgress &&
+        (installedRows.length === 0 ||
+          meta["memory_sources_seeded"] !== "1" ||
+          DEFAULT_SOURCE_GROUPS.some(
+            (group) =>
+              meta[group.flag] !== "1" &&
+              group.sources.some((def) => {
+                const row = sourceByUrl.get(def.url);
+                if (row) return row.entryCount === 0;
+                return !(group.onlyWhenEmpty && sourceRows.length > 0);
+              }),
+          ));
       return {
         sources: sourceRows.map((s) => ({
           id: s.id,
@@ -2426,7 +2934,11 @@ export const Actions = {
           entryCount:
             syncProgress && syncProgress.ownerRepo === s.ownerRepo
               ? syncProgress.done
-              : s.entryCount,
+              : bootstrapByRepo.get(s.ownerRepo)?.state === "storing"
+                ? (bootstrapByRepo.get(s.ownerRepo)?.done ?? s.entryCount)
+                : bootstrapByRepo.get(s.ownerRepo)?.state === "done"
+                  ? (bootstrapByRepo.get(s.ownerRepo)?.count ?? s.entryCount)
+                  : s.entryCount,
           starsNum: s.starsNum,
           starsText: s.starsCheckedAt ? formatStars(s.starsNum) : "",
           starsCheckedAt: s.starsCheckedAt ? s.starsCheckedAt.toISOString() : null,
@@ -2448,6 +2960,22 @@ export const Actions = {
             status: meta["translation_status"] ?? "idle",
           },
           syncProgress,
+          bootstrap: bootstrapProgress
+            ? {
+                startedAt: bootstrapProgress.startedAt,
+                total: bootstrapProgress.sources.length,
+                done: bootstrapProgress.sources.filter((s) => s.state === "done")
+                  .length,
+                failed: bootstrapProgress.sources.filter(
+                  (s) => s.state === "failed",
+                ).length,
+                sources: bootstrapProgress.sources,
+              }
+            : null,
+          bootstrapNeeded,
+          missingDefaultSources: ALL_DEFAULT_SOURCES.filter(
+            (def) => !sourceByUrl.has(def.url),
+          ).map((def) => def.ownerRepo),
         },
       };
     },
@@ -2552,32 +3080,7 @@ export const Actions = {
       // empty and is a no-op afterwards, so triggering it can only
       // install the intended initial data.
       const db = ctx.db<typeof schema>();
-      const existingInstalled = await db.select().from(schema.installedSkills).limit(1);
-      if (!existingInstalled.length) {
-        const skills = SEED_INVENTORY.skills.map((s) => ({
-          name: s.name,
-          folder: s.folder,
-          source_type: s.source_type as "custom" | "system",
-          category: s.category ?? "",
-          intro: s.intro ?? "",
-          intro_zh: s.intro_zh ?? "",
-          source_url: s.source_url ?? "",
-          source_origin: "" as const,
-          health: s.health ?? "green",
-          health_reasons: [...(s.health_reasons ?? [])],
-          skill_md_bytes: s.skill_md_bytes ?? 0,
-          has_scripts: !!s.has_scripts,
-          has_references: !!s.has_references,
-          has_templates: !!s.has_templates,
-          mentions_key_or_payment: !!s.mentions_key_or_payment,
-          call_example: s.call_example ?? "",
-        }));
-        await replaceInstalled(ctx, skills);
-        await setMeta(ctx, "last_inventory_at", SEED_INVENTORY.generated_at);
-        await setMeta(ctx, "overlap", JSON.stringify(SEED_INVENTORY.overlap_candidates));
-        await setMeta(ctx, "extras", JSON.stringify(SEED_INVENTORY.extras));
-        await setMeta(ctx, "inventory_status", "idle");
-      }
+      await seedInstalledIfEmpty(ctx);
       let error: string | null = null;
       const existingSources = await db.select().from(schema.sources).limit(1);
       if (!existingSources.length) {
@@ -2819,6 +3322,34 @@ export const Actions = {
     },
   }),
 
+  ensureDefaultSources: defineAction({
+    description: "Background bootstrap of the ten default sources: seeds the installed snapshot if empty, then fetches every missing/empty default source in parallel and stores each as it lands （先入完的先上架） with per-source progress in the panel; never re-adds a source the user removed unless force=true (owner-only 恢复缺失的默认源）. Runs post-submit and once on panel open when the first import is still pending.",
+    request: z.object({
+      force: z.boolean().default(false),
+    }),
+    response: z.object({
+      ok: z.boolean(),
+      alreadyRunning: z.boolean(),
+      total: z.number(),
+      done: z.number(),
+      failed: z.number(),
+      catalog: z.number(),
+      errors: z.array(z.string()),
+    }),
+    async handler(ctx, args) {
+      // No owner guard for the plain run, same rationale as
+      // seedInitial/ensureSources: post-submit system invocation and
+      // the panel's first-open trigger, no input beyond force, and
+      // it only ever imports the fixed default sources that were
+      // never offered. force re-adds sources the user removed, so
+      // that path is owner-only.
+      if (args.force) guardOwner(ctx);
+      const result = await runDefaultSourcesBootstrap(ctx, args.force);
+      ctx.invalidateQueries();
+      return result;
+    },
+  }),
+
   ensureMemorySources: defineAction({
     description: "One-time fill of installed skills' source repos from the user's memory / install records (only where the source link is still empty, labeled 来源：记忆/安装记录）, then resolves their GitHub stars.",
     request: z.object({}),
@@ -2873,6 +3404,14 @@ export const Actions = {
         .where(eq(schema.sources.url, url));
       if (dup.length) {
         return { ok: false, count: 0, kind: "", error: "这个源已经添加过了。" };
+      }
+      if (await readBootstrapProgress(ctx)) {
+        return {
+          ok: false,
+          count: 0,
+          kind: "",
+          error: "默认源正在后台入库，等它完成再添加新源。",
+        };
       }
       const active = await readSyncProgress(ctx);
       if (active) {
@@ -2954,6 +3493,9 @@ export const Actions = {
     response: z.object({ ok: z.boolean() }),
     async handler(ctx, args) {
       guardOwner(ctx);
+      if (await readBootstrapProgress(ctx)) {
+        throw new Error("默认源正在后台入库，等它完成再移除源。");
+      }
       const db = ctx.db<typeof schema>();
       const removed = await db
         .select({ fullName: schema.catalogEntries.fullName })

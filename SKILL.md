@@ -1,6 +1,6 @@
 ---
 name: muse-skill-market
-description: 技能集市（muse-skill-market）。用户说打开技能集市、做 skills 管理面板、skill 太多记不清、想看已安装和未安装的 skill、找新 skill、加 skill 源、判断哪些 skill 适合 Muse 使用、标记想装时使用。带线上原版面板源码（space/，React Space，22个动作）；首次使用由大模型逐字节复制 space/ 源码并通过 Muse 平台构建 Space，需要时间、不是一键导入秒开；入库在构建交付阶段同步入完，交付后第一次打开已是约七万条；渐进式仅指中途打开先看已入库部分和进度。盘点本机已安装技能，整表收录十个公开目录源（原五源含 Composio 清单与 agent-skills-hub 公开索引，外加 anthropics/skills、github/awesome-copilot、anthropics/knowledge-work-plugins、hesreallyhim/awesome-claude-code、VoltAgent/awesome-agent-skills 五个质量源，跨源去重合并），服务端分页缓存、入库进度、已安装星数解析与记忆来源回填，已装未装分开，中文分类、Muse 适配标记（适合/谨慎/不适合）、搜索筛选，生成手机电脑都能看的管理面板。只读盘点，不擅自安装任何 skill，安装前必须审计并经用户确认。图标 icon.webp 先保留，Muse 暂不支持自定义 Space 图标，安装后图标由 Muse 自动生成。
+description: 技能集市（muse-skill-market）。用户说打开技能集市、做 skills 管理面板、skill 太多记不清、想看已安装和未安装的 skill、找新 skill、加 skill 源、判断哪些 skill 适合 Muse 使用、标记想装时使用。带线上原版面板源码（space/，React Space，23个动作）；首次使用由大模型逐字节复制 space/ 源码并通过 Muse 平台构建 Space，需要时间、不是一键导入秒开；面板先交付可用，默认十源后台并行拉取、串行入库、先入完先上架，顶部显示已上架 X/10 与每源进度，不用等约七万条入完。盘点本机已安装技能，整表收录十个公开目录源（原五源含 Composio 清单与 agent-skills-hub 公开索引，外加 anthropics/skills、github/awesome-copilot、anthropics/knowledge-work-plugins、hesreallyhim/awesome-claude-code、VoltAgent/awesome-agent-skills 五个质量源，跨源去重合并），服务端分页缓存、入库进度、已安装星数解析与记忆来源回填，已装未装分开，中文分类、Muse 适配标记（适合/谨慎/不适合）、搜索筛选，生成手机电脑都能看的管理面板。只读盘点，不擅自安装任何 skill，安装前必须审计并经用户确认。图标 icon.webp 先保留，Muse 暂不支持自定义 Space 图标，安装后图标由 Muse 自动生成。
 ---
 
 # 技能集市（muse-skill-market）
@@ -9,7 +9,7 @@ description: 技能集市（muse-skill-market）。用户说打开技能集市�
 
 **先说清安装实际怎么走：** 首次使用不是一键导入现成面板。Muse（大模型）要读取 `space/` 原版源码、逐字节复制（白名单三处除外），再通过 Muse 平台构建 Space，**这一步需要时间，通常几分钟，必须如实告诉用户在构建，不要承诺秒开**。
 
-**入库在构建交付阶段同步入完：** 首次构建不只是复制源码建 Space，交付前必须把默认十源同步入库到约七万条，全部入完（拉取失败的源如实标注）才交付；用户第一次打开面板就已经是七万量级，**不是打开后才开始入库**。所谓渐进式，只是构建/入库还没结束时中途打开，能先看到已入库部分和顶部进度；不要把渐进式说成交付后打开还要等后台慢慢补全。
+**面板先交付、默认十源后台入库：** 建好 Space 就先交付，面板打开即可用，不用等约七万条全部入完。默认十源由 `ensureDefaultSources` 后台**并行拉取、串行入库、先入完的先上架**（构建交付后系统触发；打开时若还没开始会自动触发一次），顶部显示已上架 X/10 与每源拉取中/入库中状态。拉取失败的源如实标注、可在源管理点同步重试；用户移除过的默认源不自动加回，只能点源管理「恢复默认源」。
 
 ## 铁律（先读这一段）
 
@@ -30,7 +30,7 @@ description: 技能集市（muse-skill-market）。用户说打开技能集市�
 | 🔎 搜索筛选 | 名字/用途/分类搜索，分类/来源/适配/星数筛选，全部/已安装/未安装/想装四页签 |
 | ⭐ 想装清单 | 未装的可标记想装、写备注，一键复制安装请求发给 Muse |
 | 🔄 持续更新 | 重新盘点 + 同步源，想装和备注不被冲掉 |
-| ⚡ 构建期同步入库 | 交付前十源同步入库约七万条，打开即全量；渐进式仅指中途打开看已入库部分+进度 |
+| ⚡ 后台渐进入库 | 面板先交付可用，十源并行拉取、串行入库、先入完先上架，顶部已上架 X/10+每源进度 |
 
 ## 默认源
 
@@ -64,7 +64,7 @@ python3 scripts/inventory.py --json catalog.json --md catalog.md
 脚本分两阶段，stdout 每行输出一个进度 JSON 事件（`phase` 字段）：
 
 - **第一阶段 `initial`（快速，零网络）**：扫描已安装目录（默认 `/opt/muse/skills/` 与 `~/workspace/custom-skills/`，`--dir` 可加）+ 读取本地缓存里上次拉到的目录，立刻原子写出 `catalog.json` / `catalog.md`，`summary.complete=false`。这份 catalog 用于生成面板种子（seed）和汇报数字，不等于面板已经建好。
-- **第二阶段 `source_progress` + `source_done` × N**：五个目录源**并行**拉取（线程池 + gzip 压缩 + ETag 条件请求，没变只回 304）。拉取中逐源报下载百分比（`source_progress`：源名/percent/已下载字节），哪个源先回来就先合并哪个、重写 catalog 并报 `source_done`（该源条数 count + 总进度 progress_percent）。这是脚本生成 catalog 的进度事件，不代表面板打开后才入库；面板的十源入库在构建交付阶段同步入完。
+- **第二阶段 `source_progress` + `source_done` × N**：五个目录源**并行**拉取（线程池 + gzip 压缩 + ETag 条件请求，没变只回 304）。拉取中逐源报下载百分比（`source_progress`：源名/percent/已下载字节），哪个源先回来就先合并哪个、重写 catalog 并报 `source_done`（该源条数 count + 总进度 progress_percent）。这是脚本生成 catalog 的进度事件，和面板入库是两回事；面板十源由 ensureDefaultSources 后台并行拉取、串行入库、先入完先上架。
 - **收尾 `complete`**：全部源回来，`summary.complete=true`，面板撤掉「同步中」提示，报最终四数。
 
 缓存与加速：
@@ -77,7 +77,7 @@ python3 scripts/inventory.py --json catalog.json --md catalog.md
 
 ### 2. 首次构建面板（大模型逐字节复制源码构建，需要时间）
 
-`space/` 就是线上技能集市面板的原版源码（React 客户端 + Space 服务端动作 + Drizzle 迁移），不是按规格重写的仿版。用户说「打开技能集市 / 做 skills 管理面板」且面板还没建时，实际流程是：**Muse（大模型）读取 `space/` 整个目录、逐字节复制，再通过 Muse 平台构建成空间（Space）**。这不是一键导入现成面板，构建需要时间（通常几分钟，以实际为准）；开始时就如实告诉用户正在构建、要等一会儿，不要说秒开、不要把渐进式说成打开后才入库或能省掉构建与入库。图标 `icon.webp`（橙色购物袋装星星与技能卡片）先保留在仓库，Muse 目前不支持自定义 Space 图标，安装后图标由 Muse 自动生成、可能与 icon.webp 不一致，如实告诉用户；等支持后再启用，禁止按规格重新生成 UI、禁止改颜色/圆角/文案/动作——按规格重写就是和原版不一样的来源。
+`space/` 就是线上技能集市面板的原版源码（React 客户端 + Space 服务端动作 + Drizzle 迁移），不是按规格重写的仿版。用户说「打开技能集市 / 做 skills 管理面板」且面板还没建时，实际流程是：**Muse（大模型）读取 `space/` 整个目录、逐字节复制，再通过 Muse 平台构建成空间（Space）**。这不是一键导入现成面板，构建需要时间（通常几分钟，以实际为准）；开始时就如实告诉用户正在构建、要等一会儿，不要说秒开；构建本身省不掉，但入库不用等——面板先交付，十源后台渐进上架。图标 `icon.webp`（橙色购物袋装星星与技能卡片）先保留在仓库，Muse 目前不支持自定义 Space 图标，安装后图标由 Muse 自动生成、可能与 icon.webp 不一致，如实告诉用户；等支持后再启用，禁止按规格重新生成 UI、禁止改颜色/圆角/文案/动作——按规格重写就是和原版不一样的来源。
 
 只许三处与原版不同（白名单，其余哈希必须一致，见 `space/CHECKSUMS.sha256`）：
 
@@ -85,7 +85,7 @@ python3 scripts/inventory.py --json catalog.json --md catalog.md
 2. `space/server/src/actions.ts` 的 `MEMORY_SOURCES`：仓库里是空映射。只许从安装者本人的记忆/安装记录回填有证据的来源，无证据留空不猜。
 3. `space/space.json` 的 `slug` 与 `package.json` 的 `name`：可按新空间调整；`@hatch/space-sdk` 的 `file:/opt/...` 依赖由 Muse 平台提供。
 
-复制后先校验哈希（`cd space && sha256sum -c CHECKSUMS.sha256`，白名单三处除外并逐项声明），再构建，并把构建进度如实报给用户。**构建交付阶段同步入库**：建好 Space 后、交付给用户前，同步把默认十源入库到约七万条（ensureSources / ensureBigSources / ensureQualitySources），全部入完（失败源如实标注）才交付；交付后用户第一次打开就已经是七万量级，不是打开后才开始入库。渐进式仅指入库未结束时中途打开，能先看已入库部分和顶部进度。之后再打开已建好的面板，不重复首次构建，直接显示已入库全量；日常同步/过期刷新才后台更新。
+复制后先校验哈希（`cd space && sha256sum -c CHECKSUMS.sha256`，白名单三处除外并逐项声明），再构建，并把构建进度如实报给用户。**面板先交付、后台入库**：建好 Space 就交付，面板打开即可用；默认十源由 ensureDefaultSources 后台并行拉取、串行入库、先入完先上架到约七万条，顶部显示已上架 X/10 与每源状态，失败源标注可同步重试，移除过的默认源不自动加回（源管理「恢复默认源」才恢复）。不要为了等入库推迟交付。之后再打开已建好的面板，不重复首次构建和首次入库，直接显示已入库全量；日常同步/过期刷新才后台更新。
 
 ### 3. 想装与安装
 
@@ -108,24 +108,24 @@ python3 scripts/inventory.py --json catalog.json --md catalog.md
 ## 服务端分页、入库进度与已装星数（面板必须实现）
 
 - **服务端分页缓存**：目录七万量级，搜索/分类/来源/适配筛选/星数排序/分页全在服务端，前端只拉当前页；分类与适配计数预聚合；源数据、翻译、星数缓存服务端，过期后台刷新。禁止整表下发前端过滤。
-- **入库进度（中途打开可见）**：首次默认十源在构建交付阶段同步入完，交付后打开即约七万条；加源/同步分块入库，先入完先上架。渐进式只指入库未结束时中途打开，能先看已入条目、实时计数、顶部总进度 + 每源已入/总数；入库期间面板只读快路径，不重算写库堵查询；加载失败自动重试并提示可能正在入库。
+- **后台入库进度**：首次默认十源并行拉取、串行入库、先入完先上架，面板先交付可用；顶部已上架 X/10+失败数+正在处理的源，源管理每源状态（等待入库/拉取中/入库中/已上架/入库失败）；入库期间加源/移除/同步禁用，面板只读快路径不堵查询，加载失败自动重试并提示可能正在入库。加源/同步分块入库带进度。
 - **已安装星数解析**：来源链接 → 目录同名 → GitHub 同名搜索（唯一同名或星数碾压才认）；子目录标「源仓库 ★」；系统自带不显示；认不准显示「星数查不到 · 去搜 ↗」跳 GitHub 按名搜（星数降序），详情「存来源」贴链接即查星数。
 - **记忆来源回填**：查不到时从记忆/安装记录找有证据来源回填（脚本 `--memory-sources`），标「来源：记忆/安装记录」，只填空缺、不覆盖手填、无证据不猜。
 - **适配标记**：适合/谨慎/不适合三档全目录打标（规则 references/fit-rules.md），可按适配筛选，详情写判定依据，初筛不是实测。
 - **筛选计数按已选过滤**：分类/来源/适配抽屉里每个选项的条数，叠加当前页签、搜索词和另外两个已选筛选后在服务端重算，显示数 = 点选后实际筛出数；计数为 0 的选项隐藏，分类搜索「共 N 个」只算过滤后有条目的分类；抽屉提示数量已按当前筛选统计。
-- **星数排序统一规则**：独立仓库与已装条目按卡片显示星数降序（已装源仓库星数计入）；未装子目录 skill 一律排在独立仓库之后，彼此按显示的源仓库星数降序；同类条目同规则，不许一部分子目录把源仓库星当自身星数、另一部分不计；无星数排最后，不当 0 星混排。排序说明里写明该规则。
+- **星数排序统一规则**：严格按卡片显示的星数从高到低排，源仓库星数也计入、子目录 skill 不后置——显示多少星就按多少星排，不出现 ★0 排在源仓库 ★82.5k 前面；无星数排最后，不当 0 星混排。排序说明里写明该规则。
 
 ## 完全一致验收清单（每个用户装出来都一样）
 
 构建完逐项自检，汇报逐项写 ✅/❌，有 ❌ 修完再交付：
 
 - [ ] `space/` 逐字节复制，`sha256sum -c CHECKSUMS.sha256` 通过（白名单三处逐项声明：seed.ts 本人盘点、MEMORY_SOURCES 本人回填、slug/package name）
-- [ ] 已如实告知：首次构建+交付前同步入库需要时间、不是一键导入秒开；交付后第一次打开已是约七万条，渐进式仅指中途打开看已入库部分和进度
-- [ ] 服务端动作共 22 个：getPanel、queryItems、getFilterCounts、suggestItems、ensureServerIndex、seedInitial、ensureSources、ensureBigSources、ensureQualitySources、ensureMemorySources、addSource、syncSource、removeSource、setMark、refreshInventory、saveInventory、translateVisible、fetchStarsVisible、fetchInstalledStars、setInstalledSource、translateBacklog、refreshAll
+- [ ] 已如实告知：首次构建需要时间、不是一键导入秒开；面板先交付可用，默认十源后台并行拉取、串行入库、先入完先上架，顶部有已上架 X/10 进度
+- [ ] 服务端动作共 23 个：getPanel、queryItems、getFilterCounts、suggestItems、ensureServerIndex、seedInitial、ensureSources、ensureBigSources、ensureQualitySources、ensureDefaultSources、ensureMemorySources、addSource、syncSource、removeSource、setMark、refreshInventory、saveInventory、translateVisible、fetchStarsVisible、fetchInstalledStars、setInstalledSource、translateBacklog、refreshAll
 - [ ] 已如实告知图标暂不支持自定义，icon.webp 先保留，安装后图标由 Muse 自动生成
 - [ ] 概览三行原文案只换数字，口径标注只在源管理里，手机首屏不撑长
 - [ ] 四页签全部/已安装/未安装/想装，分类/来源/适配/星数四筛选，筛选计数按已选过滤、0 条选项隐藏
 - [ ] 卡片有星数（子目录标「源仓库 ★」、查不到显示「星数查不到 · 去搜 ↗」）和中文简介，星数排序按显示数字降序
 - [ ] 服务端分页每页 60 条，搜索联想、想装/备注、重新盘点保标记、源增删同步、深色模式、手机底部抽屉/电脑弹窗都可用
-- [ ] 默认十源齐全（原五源 + 五个质量源，跨源去重），hub 只收公开索引 ≥5 星并标注口径；首次十源已在交付前同步入完（打开即约七万条），中途打开有顶部进度、入库不堵面板
+- [ ] 默认十源齐全（原五源 + 五个质量源，跨源去重），hub 只收公开索引 ≥5 星并标注口径；面板先交付可用，十源后台并行拉取、串行入库、先入完先上架，顶部已上架 X/10 进度、入库不堵面板，失败源可同步重试、移除过的默认源不自动加回
 - [ ] 仓库与面板里无任何个人数据：无他人已装清单、无收藏备注、无账号信息

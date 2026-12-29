@@ -730,9 +730,11 @@ export function App() {
     retry: 20,
     retryDelay: (attempt) => Math.min(1500 + attempt * 500, 5000),
     refetchInterval: (query) => {
-      // Poll while a catalog sync is importing (progress bar) or an
-      // inventory rescan is running; otherwise stay quiet.
+      // Poll while a catalog sync / the default-source bootstrap is
+      // importing (progress bar) or an inventory rescan is running;
+      // otherwise stay quiet.
       if (query.state.data?.meta.syncProgress) return 2500;
+      if (query.state.data?.meta.bootstrap) return 2500;
       return query.state.data?.meta.inventoryStatus === "running" ? 8000 : false;
     },
   });
@@ -1157,8 +1159,34 @@ export function App() {
       setConfirmRemove(null);
       setNotice("源已移除，它收录的目录条目也一并清除了。");
     },
-    onError: () => setNotice("移除失败，再试一次。"),
+    onError: (e) =>
+      setNotice(e instanceof Error && e.message ? e.message : "移除失败，再试一次。"),
     onSettled: invalidate,
+  });
+  // Default-source bootstrap: fired once on open when the first
+  // import is still pending (fresh panel, or a killed post-submit
+  // run), and by the 恢复缺失的默认源 button with force. The import
+  // itself runs server-side with progress; this mutation just kicks
+  // it off and refreshes counts when it settles.
+  const bootstrapFiredRef = useRef(false);
+  const ensureDefaultSources = useMutation({
+    mutationFn: (force: boolean) => api.ensureDefaultSources({ force }),
+    onSuccess: (r) => {
+      if (r.alreadyRunning) return;
+      if (r.failed > 0) {
+        setNotice(
+          `默认源入库完成：${r.done}/${r.total} 个源上架，${r.failed} 个失败，可在源管理里点同步重试。`,
+        );
+      } else if (r.total > 0) {
+        setNotice(`默认源入库完成：${r.done}/${r.total} 个源已上架。`);
+      }
+    },
+    onError: () => {},
+    onSettled: () => {
+      queryClient.invalidateQueries({ queryKey: ["panel"] });
+      queryClient.invalidateQueries({ queryKey: ["panel-items"] });
+      queryClient.invalidateQueries({ queryKey: ["filter-counts"] });
+    },
   });
   const refreshInventory = useMutation({
     mutationFn: () => api.refreshInventory({}),
@@ -1523,6 +1551,40 @@ export function App() {
     }
   }, [syncActive, syncDone, queryClient]);
 
+  // Default-source bootstrap: if the first import is still pending
+  // when the panel opens (fresh panel before the post-submit run
+  // lands, or that run died), kick it off once — the panel is
+  // already usable, sources land behind it one by one. While it
+  // runs, each source that hits the shelf refreshes the list.
+  const bootstrap = panel.data?.meta.bootstrap ?? null;
+  const bootstrapNeeded = panel.data?.meta.bootstrapNeeded ?? false;
+  const { mutate: ensureDefaultSourcesMutate } = ensureDefaultSources;
+  useEffect(() => {
+    if (!bootstrapNeeded || bootstrap || syncActive) return;
+    if (bootstrapFiredRef.current) return;
+    bootstrapFiredRef.current = true;
+    ensureDefaultSourcesMutate(false);
+  }, [bootstrapNeeded, bootstrap, syncActive, ensureDefaultSourcesMutate]);
+  const bootstrapDone = bootstrap?.done ?? 0;
+  const wasBootstrapRef = useRef(false);
+  const bootstrapDoneRef = useRef(0);
+  useEffect(() => {
+    if (bootstrap) {
+      wasBootstrapRef.current = true;
+      if (bootstrapDone !== bootstrapDoneRef.current) {
+        bootstrapDoneRef.current = bootstrapDone;
+        queryClient.invalidateQueries({ queryKey: ["panel-items"] });
+        queryClient.invalidateQueries({ queryKey: ["filter-counts"] });
+      }
+    } else if (wasBootstrapRef.current) {
+      wasBootstrapRef.current = false;
+      bootstrapDoneRef.current = 0;
+      queryClient.invalidateQueries({ queryKey: ["panel"] });
+      queryClient.invalidateQueries({ queryKey: ["panel-items"] });
+      queryClient.invalidateQueries({ queryKey: ["filter-counts"] });
+    }
+  }, [bootstrap, bootstrapDone, queryClient]);
+
   const onCopy = useCallback(
     async (item: Item) => {
       const text = item.installed
@@ -1710,7 +1772,62 @@ export function App() {
           </div>
         </section>
 
-        {data.meta.syncProgress && (
+        {data.meta.bootstrap && (
+          <div className="mt-2" role="status">
+            <div className="flex items-center gap-2">
+              <span className="shrink-0 text-[11px] tabular-nums text-[var(--dim)]">
+                默认源后台入库 · 已上架 {data.meta.bootstrap.done}/
+                {data.meta.bootstrap.total} 个源
+                {data.meta.bootstrap.failed > 0
+                  ? ` · ${data.meta.bootstrap.failed} 个失败`
+                  : ""}
+              </span>
+              <span className="h-1 min-w-0 flex-1 overflow-hidden rounded-full bg-[var(--surface-alt)]">
+                <span
+                  className="block h-full rounded-full bg-[var(--accent)] transition-[width] duration-500"
+                  style={{
+                    width: `${Math.min(
+                      100,
+                      Math.round(
+                        ((data.meta.bootstrap.done + data.meta.bootstrap.failed) /
+                          Math.max(1, data.meta.bootstrap.total)) *
+                          100,
+                      ),
+                    )}%`,
+                  }}
+                />
+              </span>
+              <span className="shrink-0 text-[11px] text-[var(--dim)]">
+                先入完的先上架，可以先逛
+              </span>
+            </div>
+            {(() => {
+              const active = data.meta.bootstrap.sources.filter(
+                (s) => s.state === "fetching" || s.state === "storing",
+              );
+              if (!active.length) return null;
+              const label = active
+                .slice(0, 2)
+                .map(
+                  (s) =>
+                    `${s.ownerRepo}（${s.phase}${
+                      s.total > 0
+                        ? ` ${fmtCount(s.done)}/${fmtCount(s.total)}`
+                        : ""
+                    }）`,
+                )
+                .join("、");
+              return (
+                <p className="mt-1 truncate text-[11px] text-[var(--dim)]">
+                  正在处理 {label}
+                  {active.length > 2 ? ` 等 ${active.length} 个源` : ""}
+                </p>
+              );
+            })()}
+          </div>
+        )}
+
+        {data.meta.syncProgress && !data.meta.bootstrap && (
           <div className="mt-2 flex items-center gap-2" role="status">
             <span className="shrink-0 text-[11px] tabular-nums text-[var(--dim)]">
               正在同步 {data.meta.syncProgress.ownerRepo} ·{" "}
@@ -1810,17 +1927,57 @@ export function App() {
                 />
                 <button
                   type="submit"
-                  disabled={addSource.isPending}
+                  disabled={addSource.isPending || !!data.meta.bootstrap}
                   className="flex h-10 shrink-0 items-center justify-center rounded-xl bg-[var(--accent)] px-4 text-sm font-medium text-[var(--on-accent)] disabled:opacity-50"
                 >
-                  {addSource.isPending ? "收录中…" : "添加源"}
+                  {addSource.isPending
+                    ? "收录中…"
+                    : data.meta.bootstrap
+                      ? "入库中…"
+                      : "添加源"}
                 </button>
               </div>
               {sourceError && <p className="text-sm text-[var(--red)]">{sourceError}</p>}
             </form>
 
+            {data.meta.missingDefaultSources.length > 0 && !data.meta.bootstrap && (
+              <div className="mt-3 flex items-center justify-between gap-3 rounded-xl bg-[var(--surface-alt)] px-3 py-2">
+                <span className="min-w-0 text-xs leading-relaxed text-[var(--dim)]">
+                  默认源还缺 {data.meta.missingDefaultSources.length} 个：
+                  {data.meta.missingDefaultSources.join("、")}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => ensureDefaultSources.mutate(true)}
+                  disabled={ensureDefaultSources.isPending}
+                  className="flex h-9 shrink-0 items-center justify-center rounded-xl bg-[var(--accent)] px-3 text-[13px] font-medium text-[var(--on-accent)] disabled:opacity-50"
+                >
+                  {ensureDefaultSources.isPending ? "入库中…" : "恢复默认源"}
+                </button>
+              </div>
+            )}
+
             <ul className="mt-4 divide-y divide-[var(--border)]">
-              {data.sources.map((s) => (
+              {data.sources.map((s) => {
+                const boot = data.meta.bootstrap?.sources.find(
+                  (b) => b.ownerRepo === s.ownerRepo,
+                );
+                const bootLabel = !boot
+                  ? ""
+                  : boot.state === "waiting"
+                    ? "等待入库"
+                    : boot.state === "fetching"
+                      ? `拉取中（${boot.phase}${
+                          boot.total > 0
+                            ? ` ${fmtCount(boot.done)}/${fmtCount(boot.total)}`
+                            : ""
+                        }）`
+                      : boot.state === "storing"
+                        ? `入库中（${fmtCount(boot.done)}/${fmtCount(boot.total)}）`
+                        : boot.state === "failed"
+                          ? "入库失败"
+                          : "已上架";
+                return (
                 <li key={s.id} className="py-3">
                   <div className="flex items-start justify-between gap-3">
                     <div className="min-w-0">
@@ -1837,6 +1994,14 @@ export function App() {
                         {fmtCount(s.entryCount)} 条
                         {s.starsText ? ` · 源仓库 ★ ${s.starsText}` : ""} · 同步于{" "}
                         {formatTime(s.lastSyncedAt)}
+                        {bootLabel ? (
+                          <span className="font-medium text-[var(--accent)]">
+                            {" "}
+                            · {bootLabel}
+                          </span>
+                        ) : (
+                          ""
+                        )}
                       </div>
                       {s.syncError && (
                         <div className="mt-1 text-xs text-[var(--red)]">
@@ -1849,10 +2014,15 @@ export function App() {
                         type="button"
                         aria-label={`同步源 ${s.ownerRepo}`}
                         onClick={() => syncSource.mutate(s.id)}
-                        disabled={syncSource.isPending || !!data.meta.syncProgress}
+                        disabled={
+                          syncSource.isPending ||
+                          !!data.meta.syncProgress ||
+                          !!data.meta.bootstrap
+                        }
                         className="h-10 rounded-xl bg-[var(--surface-alt)] px-3 text-[13px] font-medium disabled:opacity-50"
                       >
-                        {data.meta.syncProgress?.ownerRepo === s.ownerRepo
+                        {data.meta.syncProgress?.ownerRepo === s.ownerRepo ||
+                        (boot && boot.state !== "done" && boot.state !== "failed")
                           ? "同步中…"
                           : "同步"}
                       </button>
@@ -1861,7 +2031,7 @@ export function App() {
                           type="button"
                           aria-label={`确认移除源 ${s.ownerRepo}`}
                           onClick={() => removeSource.mutate(s.id)}
-                          disabled={removeSource.isPending}
+                          disabled={removeSource.isPending || !!data.meta.bootstrap}
                           className="h-10 rounded-xl bg-[var(--red)] px-3 text-[13px] font-medium text-white disabled:opacity-50"
                         >
                           确认移除
@@ -1871,7 +2041,8 @@ export function App() {
                           type="button"
                           aria-label={`移除源 ${s.ownerRepo}`}
                           onClick={() => setConfirmRemove(s.id)}
-                          className="h-10 rounded-xl bg-[var(--surface-alt)] px-3 text-[13px] font-medium text-[var(--red)]"
+                          disabled={!!data.meta.bootstrap}
+                          className="h-10 rounded-xl bg-[var(--surface-alt)] px-3 text-[13px] font-medium text-[var(--red)] disabled:opacity-50"
                         >
                           移除
                         </button>
@@ -1879,7 +2050,8 @@ export function App() {
                     </div>
                   </div>
                 </li>
-              ))}
+                );
+              })}
               {data.sources.length === 0 && (
                 <li className="py-3 text-sm text-[var(--dim)]">
                   还没有源，在上面贴一个 GitHub 清单仓库链接添加。
@@ -2223,9 +2395,11 @@ export function App() {
             <p className="text-sm text-[var(--dim)]">
               {tab === "want"
                 ? "想装清单还是空的。在未安装列表里点「想装」标记候选。"
-                : data.sources.length === 0
-                  ? "还没有收录源。打开上方源管理，贴一个 GitHub 清单仓库链接。"
-                  : "没有符合条件的 skill，换个关键词或清掉筛选试试。"}
+                : data.meta.bootstrap
+                  ? "默认源正在后台入库，先入完的先上架，稍等几秒这里就有条目。"
+                  : data.sources.length === 0
+                    ? "还没有收录源。打开上方源管理，贴一个 GitHub 清单仓库链接。"
+                    : "没有符合条件的 skill，换个关键词或清掉筛选试试。"}
             </p>
             {(search || category || sourceFilter || fitFilter) && (
               <button

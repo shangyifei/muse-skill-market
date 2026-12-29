@@ -4,9 +4,9 @@
 
 Installed a hundred Skills in Muse and want to see what else is out there? This skill puts your **installed** and **not-yet-installed** skills on a single panel: what you have, what you don't, what fits Muse, and what you want to install next — all at a glance.
 
-**Ships with the original production source; on install, the model copies it byte for byte and builds it**: `space/` is the original source of the live Skill Market panel (React client + 22 Space server actions + database migrations), with a checksum manifest. Installing is not a one-click import of a ready-made panel: on first use, Muse (the model) reads the `space/` source, copies it byte for byte (except for three whitelisted items — see SKILL.md), and builds it into a Space through the Muse platform. **This takes time — usually a few minutes, depending on the actual build — it is not instant.** The upside is that every user gets exactly the same panel as the original; the only differences are each user's own installed list and catalog numbers.
+**Ships with the original production source; on install, the model copies it byte for byte and builds it**: `space/` is the original source of the live Skill Market panel (React client + 23 Space server actions + database migrations), with a checksum manifest. Installing is not a one-click import of a ready-made panel: on first use, Muse (the model) reads the `space/` source, copies it byte for byte (except for three whitelisted items — see SKILL.md), and builds it into a Space through the Muse platform. **This takes time — usually a few minutes, depending on the actual build — it is not instant.** The upside is that every user gets exactly the same panel as the original; the only differences are each user's own installed list and catalog numbers.
 
-**Catalog ingestion finishes during the build, before delivery**: the first build does more than copy source and create the Space — before delivery it also syncs the five default sources into the database, roughly 70,000 entries, and only delivers once ingestion is complete (any source that fails to fetch is labeled as such). So the first time you open the panel it is already at the ~70k scale; **ingestion does not start after you open it**. "Progressive" only means that if you open the panel mid-build/mid-ingestion, you can already see the portion ingested so far plus a progress indicator at the top; it does not mean that after a normal delivery you still have to wait for background backfilling.
+**The panel is delivered first; the ten default sources ingest in the background**: once the Space is built it is delivered and usable right away — you do not wait for all ~70,000 entries. The ten default sources **fetch in parallel, store one at a time, and go live as each finishes** (`ensureDefaultSources`, triggered by the system after build delivery, or automatically once on panel open if it has not started yet), with "X/10 sources live" plus per-source fetching/storing state at the top, so you can browse what is already live. Failed sources are labeled and can be retried with Sync in source management; a default source you removed is never re-added automatically — use the "Restore default sources" button in source management.
 
 ## What it does
 
@@ -16,7 +16,7 @@ Installed a hundred Skills in Muse and want to see what else is out there? This 
 - 🔎 **Search and filters**: search by name/purpose/category with suggestions; filter by category/source/fit/stars; four tabs — All / Installed / Not installed / Want to install; categories and badges are in Chinese
 - ⭐ **Want-to-install list**: mark not-installed skills as "want", add notes, and copy an install request to send to Muse in one click; for installed skills, copy a usage example
 - 🔄 **Stays up to date**: re-inventory + source sync without wiping your want list or notes; incremental updates stay smooth
-- ⚡ **Ingestion during the build**: the ten sources are synced in before delivery (~70,000 entries), so the first open is already the full catalog; "progressive" only refers to seeing partial results and progress if you open it mid-way
+- ⚡ **Background progressive ingestion**: the panel is delivered and usable first; the ten sources fetch in parallel, store serially, and go live as each finishes, with X/10 progress at the top — no waiting for all ~70,000 entries
 
 ## Install, build, and ingestion (how it actually works)
 
@@ -28,26 +28,27 @@ First use: "打开技能集市" (Open the Skill Market)
        Muse platform → only then can the panel be opened.
        This is not a one-click import of a ready-made panel, and not instant;
        please wait for the build to finish.
-  └─ Step 2: Sync ingestion during build delivery (finished before delivery)
-       The five default sources are synced into the database (~70,000 entries)
-       before delivery; delivery happens only after ingestion completes.
-       The first open is already at the ~70k scale — ingestion does not
-       start after opening.
-       "Progressive" only means opening mid-way: you see the portion already
-       ingested plus progress at the top, without resetting your search,
-       scroll position, or want marks.
-  └─ Done: the sync notice is removed and final installed / catalog /
-       not-installed / fit-distribution numbers are reported
+  └─ Step 2: Panel delivered first, ten default sources ingest in the
+       background (ensureDefaultSources)
+       Sources fetch in parallel, store one at a time, and go live as
+       each finishes, filling in ~70,000 entries progressively.
+       The panel is usable immediately, with X/10 live plus per-source
+       fetching/storing progress at the top; search, scroll position,
+       and want marks are not reset. Failed sources are labeled and
+       can be retried with Sync in source management.
+  └─ Done: once all ten sources are live the ingestion progress clears
+       and final installed / catalog / not-installed / fit-distribution
+       numbers are reported
 ```
 
-Opening the already-built panel afterwards does not repeat the first build; it directly shows the ~70,000 ingested entries. Only routine syncs / stale-source refreshes update in the background, which is a different thing from first-time ingestion.
+Opening the already-built panel afterwards does not repeat the first build or first ingestion; it directly shows the ~70,000 ingested entries. Only routine syncs / stale-source refreshes update in the background.
 
 - One cache per source, by default in `~/.cache/muse-skill-market/`; a cache fresher than 24 hours is used directly with no requests; when stale, old data is shown first and refreshed in the background.
 - If a source fails to fetch, its cached old data is kept and the failure is labeled — the catalog is never misreported as empty.
 
 ## What the panel looks like
 
-Once installed, say "打开技能集市" (Open the Skill Market): the first time, the panel is built and ~70,000 entries are synced in before delivery (this takes time); after delivery, the first open is already the full catalog, on both phone and desktop:
+Once installed, say "打开技能集市" (Open the Skill Market): the first time, the panel is built (this takes time), delivered usable first, and the ten default sources fill in ~70,000 entries in the background, on both phone and desktop:
 
 ![Skill Market panel screenshot (desktop)](assets/screenshot.png)
 
@@ -78,7 +79,7 @@ Adding a new source: paste a GitHub repository link in the panel's source manage
 The ten default sources: awesome-claude-video-skills, awesome-muse-skills, agentic-awesome-skills, ComposioHQ/awesome-claude-skills, and the zhuyansen/agent-skills-hub public index, plus five quality sources — anthropics/skills, github/awesome-copilot, anthropics/knowledge-work-plugins, hesreallyhim/awesome-claude-code (Skills section only), and VoltAgent/awesome-agent-skills; cross-source duplicates are merged by name/link and details show multiple sources. There is also a local list, references/x-hot-skills.md / .json (82 deduplicated X-popular skills, not individually install-tested; audit before installing). With a catalog at the ~70k scale, **all queries run on the server**: search/filter/sort/pagination happen in server-side SQL and the frontend only fetches the current page (60 entries); category/fit/tab counts are pre-aggregated and cached on the server; source data, Chinese translations, and star counts are cached server-side and refreshed in the background when stale. However large the sources grow, the frontend load stays the same.
 
 - **agent-skills-hub only includes the official public index (≥5 stars, ~61,800 entries)**, with stars/category/safety ratings/Chinese search terms; its full catalog (~267,000 entries) lives in the site's database, and its NOTICE states it is not licensed for redistribution, so this project does not scrape the full catalog. The source is labeled "公开索引 · ≥5星" (public index · ≥5 stars).
-- **Ingestion shows progress (visible if you open mid-way)**: on first build, the ten default sources finish syncing during build delivery, so opening shows ~70,000 entries; when adding/syncing a source, ingestion is chunked and each source goes live as soon as it finishes. "Progressive" only means that if you open the panel before ingestion ends, you can see entries already ingested, live counts, and overall progress at the top plus per-source progress (ingested/total); during ingestion the panel uses a read-only fast path (cached counts + live totals) so it is not blocked by ingestion, and load failures retry automatically with a hint that ingestion may be in progress.
+- **Background ingestion shows progress**: on first build, the ten default sources fetch in parallel, store serially, and go live as each finishes while the panel is already usable; the top shows X/10 live, failures, and the sources currently being processed (fetching/storing, ingested/total), and source management shows each source's state. Adding/removing/syncing sources is disabled during this bootstrap to avoid write conflicts; the panel uses a read-only fast path (cached counts + live totals) so it is not blocked, and load failures retry automatically with a hint that ingestion may be in progress. Adding/syncing a source is likewise chunked with progress.
 - **Filter counts follow your current selections**: every option count in the category/source/fit drawers is recomputed against the current tab, search term, and the other two selected filters — the number shown is exactly what you get when you tap it; options with 0 entries are hidden, and the category total only counts categories that still have entries after filtering.
 
 ## Installed-skill stars and source backfill
@@ -114,7 +115,7 @@ npx skills add shangyifei/muse-skill-market
 
 Say to Muse:
 
-- "打开技能集市" (Open the Skill Market) — the first time, the model copies the source, builds the panel, and syncs ~70,000 entries in before delivery (takes time); after delivery, the first open is already the full catalog
+- "打开技能集市" (Open the Skill Market) — the first time, the model copies the source and builds the panel (takes time), delivers it usable first, and the ten default sources fill in ~70,000 entries in the background
 - "看看有什么 skill 能装" (See what skills I can install) — recommendations by fit badge and purpose
 - "把这个源加上：<GitHub 链接>" (Add this source: <GitHub link>) — add a new source with full-table ingestion
 - "刷新面板" (Refresh the panel) — re-inventory + sync sources and compare what changed
