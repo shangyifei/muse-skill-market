@@ -1,0 +1,2948 @@
+import { defineAction, z, type ActionsModule, type Ctx } from "@hatch/space-sdk";
+import { and, asc, eq, inArray, ne, or, sql } from "drizzle-orm";
+import type { BatchItem } from "drizzle-orm/batch";
+import * as schema from "./schema";
+import { SEED_INVENTORY } from "./seed";
+import {
+  bumpDataVersion,
+  catalogIndexFields,
+  ensureCatalogIndex,
+  filterCounts,
+  formatStars,
+  getAggregates,
+  getMeta,
+  needsZh,
+  queryItems,
+  recomputeClaims,
+  setMeta,
+  suggestItems,
+} from "./catalog-index";
+
+const DEFAULT_SOURCE_URL = "https://github.com/zhuyansen/awesome-claude-video-skills";
+const DEFAULT_SOURCE_NAME = "awesome-claude-video-skills（视频 skill 目录）";
+
+// Sources the user asked to add on 2026-12-29, on top of the original
+// default. ensureSources adds whichever are missing, exactly once.
+const EXTRA_SOURCES = [
+  {
+    url: "https://github.com/aicodedecode/awesome-muse-skills",
+    ownerRepo: "aicodedecode/awesome-muse-skills",
+    name: "awesome-muse-skills（Muse skill 目录）",
+  },
+  {
+    url: "https://github.com/sickn33/agentic-awesome-skills",
+    ownerRepo: "sickn33/agentic-awesome-skills",
+    name: "agentic-awesome-skills（通用 skill 目录）",
+  },
+];
+
+// The two big sources the user asked to add on 2026-12-29 after the
+// server-pagination refactor: agent-skills-hub (the 267k directory;
+// its public search index carries the >=5-star entries, see
+// fetchHubCatalog) and ComposioHQ/awesome-claude-skills (82k stars,
+// README list). ensureBigSources adds whichever are missing, once.
+const BIG_SOURCES = [
+  {
+    url: "https://github.com/ComposioHQ/awesome-claude-skills",
+    ownerRepo: "ComposioHQ/awesome-claude-skills",
+    name: "awesome-claude-skills（Composio 精选）",
+  },
+  {
+    url: "https://github.com/zhuyansen/agent-skills-hub",
+    ownerRepo: "zhuyansen/agent-skills-hub",
+    name: "agent-skills-hub（公开索引 · ≥5星）",
+  },
+];
+
+// Installed custom skills whose source repo GitHub same-name search
+// cannot determine (collection subdirectories, renamed repos), but
+// whose provenance the user's memory / install records / the skill's
+// own files do record — gathered 2026-12-29 at the user's request
+// （面板盘点：GitHub 查不到就从记忆查来源）. ensureMemorySources fills
+// these into source_url only where it is still empty, labeled
+// source_origin "memory"; a link the user already filled is never
+// overwritten, and the remaining installed skills had no evidence,
+// so they stay blank rather than guessed.
+const MEMORY_SOURCES: Record<string, string> = {}; // published package: empty; filled only from the installing user's own records
+
+const installedSkillInput = z.object({
+  name: z.string().min(1).max(200),
+  folder: z.string().min(1).max(200),
+  source_type: z.enum(["custom", "system"]),
+  category: z.string().max(100).default(""),
+  intro: z.string().max(2000).default(""),
+  intro_zh: z.string().max(2000).default(""),
+  source_url: z.string().max(500).default(""),
+  // Provenance of source_url: "memory" (memory / install records),
+  // "inventory" (the skill's own SKILL.md), "user" (pasted in panel).
+  source_origin: z.enum(["", "memory", "inventory", "user"]).default(""),
+  health: z.string().max(20).default("green"),
+  health_reasons: z.array(z.string().max(500)).max(10).default([]),
+  skill_md_bytes: z.number().int().min(0).default(0),
+  has_scripts: z.boolean().default(false),
+  has_references: z.boolean().default(false),
+  has_templates: z.boolean().default(false),
+  mentions_key_or_payment: z.boolean().default(false),
+  call_example: z.string().max(500).default(""),
+});
+
+type InstalledInput = z.infer<typeof installedSkillInput>;
+
+function guardOwner(ctx: Ctx) {
+  // Fail closed: only a verified owner viewer may mutate. The owner's
+  // page, Muse (delegate "agent"), schedule (delegate "schedule") and
+  // the post-submit seed all arrive as local viewers with isOwner true;
+  // share-link guests and signed-out callers do not.
+  if (ctx.viewer?.isOwner !== true) {
+    throw new Error("只有面板主人可以修改这里的数据。");
+  }
+}
+
+function installedRow(s: InstalledInput) {
+  return {
+    name: s.name,
+    folder: s.folder,
+    sourceType: s.source_type,
+    category: s.category,
+    intro: s.intro.slice(0, 400),
+    introZh: s.intro_zh.slice(0, 400),
+    sourceUrl: s.source_url,
+    sourceOrigin: s.source_url ? s.source_origin : "",
+    health: s.health,
+    healthReasons: JSON.stringify(s.health_reasons),
+    skillMdBytes: s.skill_md_bytes,
+    hasScripts: s.has_scripts ? 1 : 0,
+    hasReferences: s.has_references ? 1 : 0,
+    hasTemplates: s.has_templates ? 1 : 0,
+    mentionsKey: s.mentions_key_or_payment ? 1 : 0,
+    callExample: s.call_example || `用 $${s.folder} 帮我处理一下`,
+  };
+}
+
+async function replaceInstalled(ctx: Ctx, skills: InstalledInput[]) {
+  const db = ctx.db<typeof schema>();
+  // Preserve what the panel already worked out and a rescan would
+  // otherwise wipe: Chinese intros, a source link the user pasted in
+  // (or an earlier scan found), and the resolved GitHub stars. Stars
+  // only carry over when the source repo did not change under them.
+  const prior = await db
+    .select({
+      folder: schema.installedSkills.folder,
+      introZh: schema.installedSkills.introZh,
+      sourceUrl: schema.installedSkills.sourceUrl,
+      sourceOrigin: schema.installedSkills.sourceOrigin,
+      starsNum: schema.installedSkills.starsNum,
+      starsText: schema.installedSkills.starsText,
+      starsRepo: schema.installedSkills.starsRepo,
+      starsKind: schema.installedSkills.starsKind,
+      starsOrigin: schema.installedSkills.starsOrigin,
+      starsCheckedAt: schema.installedSkills.starsCheckedAt,
+    })
+    .from(schema.installedSkills);
+  const priorByFolder = new Map(prior.map((p) => [p.folder.toLowerCase(), p]));
+  const preservedStars = new Map<
+    string,
+    Pick<
+      (typeof prior)[number],
+      "starsNum" | "starsText" | "starsRepo" | "starsKind" | "starsOrigin" | "starsCheckedAt"
+    >
+  >();
+  for (const s of skills) {
+    const p = priorByFolder.get(s.folder.toLowerCase());
+    if (!p) continue;
+    if (!s.intro_zh && p.introZh) s.intro_zh = p.introZh;
+    // Source link precedence across a rescan: a link the user pasted
+    // in the panel always wins; otherwise whatever the panel already
+    // recorded (memory / install records, an earlier scan) survives
+    // when this scan found nothing, and keeps its provenance label
+    // when this scan re-found the same repo. A different repo from
+    // this scan (SKILL.md link or memory evidence) replaces the old
+    // one and carries its own provenance.
+    if (p.sourceOrigin === "user" && p.sourceUrl) {
+      s.source_url = p.sourceUrl;
+      s.source_origin = "user";
+    } else if (!s.source_url && p.sourceUrl) {
+      s.source_url = p.sourceUrl;
+      s.source_origin =
+        p.sourceOrigin === "memory" || p.sourceOrigin === "inventory"
+          ? p.sourceOrigin
+          : s.source_origin;
+    } else if (s.source_url && p.sourceUrl) {
+      const rescannedRepo = parseGithubUrl(s.source_url);
+      const priorRepo = parseGithubUrl(p.sourceUrl);
+      const sameRepo =
+        rescannedRepo &&
+        priorRepo &&
+        `${rescannedRepo.owner}/${rescannedRepo.repo}`.toLowerCase() ===
+          `${priorRepo.owner}/${priorRepo.repo}`.toLowerCase();
+      if (sameRepo && (p.sourceOrigin === "memory" || p.sourceOrigin === "inventory")) {
+        s.source_origin = p.sourceOrigin;
+      }
+    }
+    const finalRepo = s.source_url ? parseGithubUrl(s.source_url) : null;
+    const priorRepo = p.sourceUrl ? parseGithubUrl(p.sourceUrl) : null;
+    const sameRepo =
+      !finalRepo ||
+      (priorRepo &&
+        `${finalRepo.owner}/${finalRepo.repo}`.toLowerCase() ===
+          `${priorRepo.owner}/${priorRepo.repo}`.toLowerCase());
+    if (p.starsCheckedAt && sameRepo) {
+      preservedStars.set(s.folder.toLowerCase(), {
+        starsNum: p.starsNum,
+        starsText: p.starsText,
+        starsRepo: p.starsRepo,
+        starsKind: p.starsKind,
+        starsOrigin: p.starsOrigin,
+        starsCheckedAt: p.starsCheckedAt,
+      });
+    }
+  }
+  await db.delete(schema.installedSkills);
+  for (let i = 0; i < skills.length; i += 100) {
+    const chunk = skills.slice(i, i + 100).map((s) => ({
+      ...installedRow(s),
+      ...(preservedStars.get(s.folder.toLowerCase()) ?? {}),
+    }));
+    if (chunk.length) await db.insert(schema.installedSkills).values(chunk);
+  }
+  // Installed set changed: catalog entries claim installed skills by
+  // URL / repo name, and that assignment is precomputed server-side.
+  await recomputeClaims(ctx);
+}
+
+// ---------- GitHub source fetching / parsing ----------
+
+function parseGithubUrl(raw: string): { owner: string; repo: string } | null {
+  const text = raw.trim().replace(/\.git$/, "");
+  const m =
+    text.match(/github\.com[/:]([\w.-]+)\/([\w.-]+)/i) ??
+    text.match(/^([\w.-]+)\/([\w.-]+)$/);
+  if (!m || !m[1] || !m[2]) return null;
+  return { owner: m[1], repo: m[2] };
+}
+
+const GH_HEADERS = {
+  Accept: "application/vnd.github+json",
+  "User-Agent": "muse-skills-panel",
+};
+
+type CatalogDraft = {
+  fullName: string;
+  repoName: string;
+  url: string;
+  starsText: string;
+  starsNum: number;
+  description: string;
+  category: string;
+  safety: string;
+  safetyUrl: string;
+  searchExtra?: string;
+  skipBacklogTranslate?: boolean;
+};
+
+// Sync progress for large sources: written to panel_meta as the
+// import advances (download → parse → chunked insert) so the panel
+// can show a live progress bar by polling the shell, instead of one
+// long silent mutation. One sync at a time (global lock below).
+type SyncProgress = {
+  ownerRepo: string;
+  phase: string;
+  done: number;
+  total: number;
+  startedAt: string;
+};
+
+type ProgressFn = (phase: string, done: number, total: number) => Promise<void>;
+
+async function readSyncProgress(
+  ctx: Ctx,
+  knownMeta?: Record<string, string>,
+): Promise<SyncProgress | null> {
+  const meta = knownMeta ?? (await getMeta(ctx));
+  const raw = meta["sync_progress"];
+  if (!raw) return null;
+  try {
+    const parsed = JSON.parse(raw) as SyncProgress;
+    // A crashed/killed sync leaves stale progress behind; after
+    // 15 minutes it no longer blocks or displays.
+    if (Date.now() - new Date(parsed.startedAt).getTime() > 15 * 60_000) {
+      return null;
+    }
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+function syncProgressWriter(ctx: Ctx, ownerRepo: string): ProgressFn {
+  const startedAt = new Date().toISOString();
+  let lastWrite = 0;
+  return async (phase, done, total) => {
+    const now = Date.now();
+    // Throttle meta writes during chunked inserts (hundreds of
+    // chunks); phase changes and completion always write.
+    if (phase === "入库" && done < total && now - lastWrite < 1500) return;
+    lastWrite = now;
+    await setMeta(
+      ctx,
+      "sync_progress",
+      JSON.stringify({ ownerRepo, phase, done, total, startedAt }),
+    );
+  };
+}
+
+async function clearSyncProgress(ctx: Ctx) {
+  await setMeta(ctx, "sync_progress", "");
+}
+
+function parseStars(text: string): number {
+  const t = text.trim().replace(/,/g, "").replace(/⭐|★/g, "").trim();
+  const m = t.match(/^([\d.]+)\s*([kKmM])?$/);
+  if (!m || !m[1]) return 0;
+  const n = parseFloat(m[1]);
+  if (Number.isNaN(n)) return 0;
+  const mult = m[2]?.toLowerCase() === "k" ? 1_000 : m[2]?.toLowerCase() === "m" ? 1_000_000 : 1;
+  return Math.round(n * mult);
+}
+
+function cleanCategory(raw: string): string {
+  return raw.replace(/^[^\p{L}\p{N}]+/u, "").trim().slice(0, 60);
+}
+
+function cleanListDescription(raw: string): string {
+  return raw
+    .replace(/\s*\*By \[[^\]]*\]\([^)]*\)\*\s*$/i, "")
+    .replace(/\[([^\]]+)\]\([^)]*\)/g, "$1")
+    .replace(/\*\*([^*]+)\*\*/g, "$1")
+    .replace(/`([^`]+)`/g, "$1")
+    .trim()
+    .slice(0, 500);
+}
+
+// README catalogs come in two shapes: table rows under ## headings
+// (awesome-claude-video-skills) and list items under ## Skills / ###
+// category headings (ComposioHQ/awesome-claude-skills), where links
+// may point at a standalone repo, a subdirectory of another repo
+// (…/tree/<branch>/<path>), or a relative directory of the source
+// repo itself (./docx/). When the README has a ## Skills section,
+// only that section is catalogued — the rest is docs/resources.
+function parseCatalogMarkdown(
+  md: string,
+  owner: string,
+  repo: string,
+  branch: string,
+): CatalogDraft[] {
+  const selfFullName = `${owner}/${repo}`;
+  const out: CatalogDraft[] = [];
+  const seen = new Set<string>();
+  const hasSkillsSection = /^##\s+Skills\s*$/m.test(md);
+  let inCatalog = !hasSkillsSection;
+  let category = "";
+  const push = (d: CatalogDraft) => {
+    const key = d.fullName.toLowerCase();
+    if (key === selfFullName.toLowerCase() || seen.has(key)) return;
+    seen.add(key);
+    out.push(d);
+  };
+  for (const line of md.split("\n")) {
+    const heading2 = line.match(/^##\s+(.+)/);
+    if (heading2?.[1]) {
+      const title = cleanCategory(heading2[1]);
+      if (hasSkillsSection) {
+        inCatalog = title.toLowerCase() === "skills";
+        category = "";
+      } else {
+        category = title;
+      }
+      continue;
+    }
+    const heading3 = line.match(/^###\s+(.+)/);
+    if (heading3?.[1]) {
+      if (inCatalog) category = cleanCategory(heading3[1]);
+      continue;
+    }
+    if (!inCatalog) continue;
+    // Table row: | [owner/repo](url) | stars | description | [SAFE](url) |
+    const row = line.match(
+      /^\|\s*\[([^\]]+)\]\((https:\/\/github\.com\/[\w.-]+\/[\w.-]+)\/?\)\s*\|([^|]*)\|([^|]*)\|(?:\s*\[([^\]]*)\]\(([^)]*)\)\s*\|)?/,
+    );
+    if (row?.[1] && row[2]) {
+      const fullName = row[1].trim();
+      push({
+        fullName,
+        repoName: fullName.split("/").pop() ?? fullName,
+        url: row[2],
+        starsText: (row[3] ?? "").trim(),
+        starsNum: parseStars(row[3] ?? ""),
+        description: (row[4] ?? "").trim().slice(0, 500),
+        category,
+        safety: (row[5] ?? "").trim(),
+        safetyUrl: (row[6] ?? "").trim(),
+      });
+      continue;
+    }
+    // List item: - [name](link) - description
+    const item = line.match(
+      /^\s*[-*]\s+\[([^\]]+)\]\(([^)\s]+)\)\s*(?:[-–—:：]\s*(.*))?$/,
+    );
+    if (!item?.[1] || !item[2]) continue;
+    const description = cleanListDescription(item[3] ?? "");
+    const link = item[2];
+    const tree = link.match(
+      /^https:\/\/github\.com\/([\w.-]+)\/([\w.-]+)\/tree\/([\w.-]+)\/(.+?)\/?$/,
+    );
+    if (tree?.[1] && tree[2] && tree[4]) {
+      const path = tree[4].replace(/^\/+|\/+$/g, "");
+      push({
+        fullName: `${tree[1]}/${tree[2]}/${path}`,
+        repoName: path.split("/").pop() ?? path,
+        url: link.replace(/\/$/, ""),
+        starsText: "",
+        starsNum: 0,
+        description,
+        category,
+        safety: "",
+        safetyUrl: "",
+      });
+      continue;
+    }
+    const standalone = link.match(
+      /^https:\/\/github\.com\/([\w.-]+)\/([\w.-]+)\/?$/,
+    );
+    if (standalone?.[1] && standalone[2]) {
+      push({
+        fullName: `${standalone[1]}/${standalone[2]}`,
+        repoName: standalone[2],
+        url: `https://github.com/${standalone[1]}/${standalone[2]}`,
+        starsText: "",
+        starsNum: 0,
+        description,
+        category,
+        safety: "",
+        safetyUrl: "",
+      });
+      continue;
+    }
+    const relative = link.match(/^\.\/([\w.-]+(?:\/[\w.-]+)*)\/?$/);
+    if (relative?.[1]) {
+      const path = relative[1];
+      push({
+        fullName: `${owner}/${repo}/${path}`,
+        repoName: path.split("/").pop() ?? path,
+        url: `https://github.com/${owner}/${repo}/tree/${branch}/${path}`,
+        starsText: "",
+        starsNum: 0,
+        description,
+        category,
+        safety: "",
+        safetyUrl: "",
+      });
+    }
+    // External non-GitHub links are not installable skill repos; skip.
+  }
+  return out;
+}
+
+// Structured catalog files some list repos publish next to their README:
+// catalog.csv (name,description,category,source,path) and
+// skills_index.json ([{name,path,category,description,risk,...}]).
+// Entries point at the skill's directory inside the source repo.
+function subdirEntry(
+  owner: string,
+  repo: string,
+  branch: string,
+  name: string,
+  path: string,
+  description: string,
+  category: string,
+  safety: string,
+): CatalogDraft {
+  const cleanPath = path.replace(/^\/+|\/+$/g, "");
+  const encoded = cleanPath.split("/").map(encodeURIComponent).join("/");
+  return {
+    fullName: `${owner}/${repo}/${cleanPath}`,
+    repoName: name,
+    url: `https://github.com/${owner}/${repo}/tree/${branch}/${encoded}`,
+    starsText: "",
+    starsNum: 0,
+    description: description.trim().slice(0, 300),
+    category: category.trim().slice(0, 60),
+    safety,
+    safetyUrl: "",
+  };
+}
+
+function parseCsvRows(text: string): string[][] {
+  const rows: string[][] = [];
+  let row: string[] = [];
+  let field = "";
+  let inQuotes = false;
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i] ?? "";
+    if (inQuotes) {
+      if (ch === '"') {
+        if (text[i + 1] === '"') {
+          field += '"';
+          i++;
+        } else {
+          inQuotes = false;
+        }
+      } else {
+        field += ch;
+      }
+    } else if (ch === '"') {
+      inQuotes = true;
+    } else if (ch === ",") {
+      row.push(field);
+      field = "";
+    } else if (ch === "\n" || ch === "\r") {
+      if (ch === "\r" && text[i + 1] === "\n") i++;
+      row.push(field);
+      field = "";
+      if (row.some((c) => c.trim() !== "")) rows.push(row);
+      row = [];
+    } else {
+      field += ch;
+    }
+  }
+  row.push(field);
+  if (row.some((c) => c.trim() !== "")) rows.push(row);
+  return rows;
+}
+
+function parseCatalogCsv(
+  text: string,
+  owner: string,
+  repo: string,
+  branch: string,
+): CatalogDraft[] {
+  const rows = parseCsvRows(text);
+  const header = (rows[0] ?? []).map((h) => h.trim().toLowerCase());
+  const col = (name: string) => header.indexOf(name);
+  const nameCol = col("name");
+  const pathCol = col("path");
+  if (nameCol < 0 || pathCol < 0) return [];
+  const descCol = col("description");
+  const catCol = col("category");
+  const out: CatalogDraft[] = [];
+  const seen = new Set<string>();
+  for (const r of rows.slice(1)) {
+    const name = (r[nameCol] ?? "").trim();
+    const path = (r[pathCol] ?? "").trim();
+    if (!name || !path || seen.has(path.toLowerCase())) continue;
+    seen.add(path.toLowerCase());
+    out.push(
+      subdirEntry(
+        owner,
+        repo,
+        branch,
+        name,
+        path,
+        descCol >= 0 ? (r[descCol] ?? "") : "",
+        catCol >= 0 ? (r[catCol] ?? "") : "",
+        "",
+      ),
+    );
+  }
+  return out;
+}
+
+function parseSkillsIndexJson(
+  text: string,
+  owner: string,
+  repo: string,
+  branch: string,
+): CatalogDraft[] {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    return [];
+  }
+  if (!Array.isArray(parsed)) return [];
+  const out: CatalogDraft[] = [];
+  const seen = new Set<string>();
+  for (const item of parsed) {
+    if (!item || typeof item !== "object") continue;
+    const o = item as Record<string, unknown>;
+    const name = typeof o["name"] === "string" ? o["name"].trim() : "";
+    const path = typeof o["path"] === "string" ? o["path"].trim() : "";
+    if (!name || !path || seen.has(path.toLowerCase())) continue;
+    seen.add(path.toLowerCase());
+    const risk = typeof o["risk"] === "string" ? o["risk"].trim().toLowerCase() : "";
+    const safety =
+      risk === "safe"
+        ? "SAFE"
+        : risk && risk !== "none" && risk !== "unknown"
+          ? `风险 ${risk.toUpperCase()}`
+          : "";
+    out.push(
+      subdirEntry(
+        owner,
+        repo,
+        branch,
+        name,
+        path,
+        typeof o["description"] === "string" ? o["description"] : "",
+        typeof o["category"] === "string" ? o["category"] : "",
+        safety,
+      ),
+    );
+  }
+  return out;
+}
+
+// agent-skills-hub's catalog does not live in its repo (the repo is
+// the site's code; the 267k+ directory sits in its hosted database,
+// which its NOTICE reserves to the site itself). The sanctioned
+// public channel is the read-only search index the project publishes
+// for agents/CLI offline use (agentskillshub.top/search-index.json,
+// CC BY 4.0 catalog metadata): every entry with >= 5 stars — 61,802
+// at check time — with stars, category, security grade and Chinese
+// search keywords. That whole index is what gets stored; entries
+// under 5 stars are not in the public index and stay out rather
+// than scraping the site's private backend.
+async function fetchHubCatalog(
+  onProgress?: ProgressFn,
+): Promise<CatalogDraft[]> {
+  await onProgress?.("拉取公开索引", 0, 0);
+  const res = await fetch("https://agentskillshub.top/search-index.json", {
+    headers: { "User-Agent": "muse-skills-panel" },
+  });
+  if (!res.ok) {
+    throw new Error(`agent-skills-hub 公开索引返回 ${res.status}，稍后再试。`);
+  }
+  const data = (await res.json()) as {
+    count?: number;
+    skills?: {
+      f?: string;
+      n?: string;
+      s?: number;
+      d?: string;
+      c?: string;
+      g?: string;
+      t?: string[];
+      p?: string[];
+      w?: string;
+    }[];
+  };
+  const skills = data.skills ?? [];
+  if (skills.length < 3) {
+    throw new Error("agent-skills-hub 公开索引为空，稍后再试。");
+  }
+  await onProgress?.("解析索引", 0, skills.length);
+  const gradeSafety: Record<string, string> = {
+    safe: "SAFE",
+    caution: "CAUTION",
+    unsafe: "风险 UNSAFE",
+    reject: "风险 REJECT",
+  };
+  const out: CatalogDraft[] = [];
+  const seen = new Set<string>();
+  let parsedCount = 0;
+  for (const item of skills) {
+    // Yield periodically: mapping 61k entries in one synchronous run
+    // starves concurrent panel queries sharing the worker, which is
+    // what left the panel hanging during this import.
+    if (++parsedCount % 4000 === 0) {
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    }
+    const fullName = (item.f ?? "").trim();
+    if (!/^[\w.-]+\/[\w.-]+$/.test(fullName)) continue;
+    const key = fullName.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    const stars = typeof item.s === "number" ? item.s : 0;
+    const safety = gradeSafety[(item.g ?? "").toLowerCase()] ?? "";
+    out.push({
+      fullName,
+      repoName: (item.n ?? "").trim() || (fullName.split("/")[1] ?? fullName),
+      url: `https://github.com/${fullName}`,
+      starsText: formatStars(stars),
+      starsNum: stars,
+      description: (item.d ?? "").trim().slice(0, 300),
+      category: (item.c ?? "").trim().slice(0, 60),
+      safety,
+      // Per-repo grade pages exist for 50+ star repos.
+      safetyUrl:
+        safety && stars >= 50
+          ? `https://agentskillshub.top/skill/${fullName}/`
+          : "",
+      searchExtra: [item.w ?? "", ...(item.t ?? []), ...(item.p ?? [])]
+        .join(" ")
+        .slice(0, 600),
+      skipBacklogTranslate: true,
+    });
+  }
+  return out;
+}
+
+async function fetchSourceCatalog(
+  owner: string,
+  repo: string,
+  onProgress?: ProgressFn,
+): Promise<{
+  kind: "list" | "single";
+  name: string;
+  entries: CatalogDraft[];
+  sourceStars: number;
+}> {
+  const apiRes = await fetch(`https://api.github.com/repos/${owner}/${repo}`, {
+    headers: GH_HEADERS,
+  });
+  if (apiRes.status === 404) throw new Error(`找不到仓库 ${owner}/${repo}，检查一下链接。`);
+  if (!apiRes.ok) throw new Error(`GitHub 接口返回 ${apiRes.status}，稍后再试。`);
+  const api = (await apiRes.json()) as {
+    default_branch?: string;
+    description?: string | null;
+    stargazers_count?: number;
+    name?: string;
+  };
+  const branch = api.default_branch ?? "main";
+  const fullName = `${owner}/${repo}`;
+
+  // agent-skills-hub publishes its catalog as a public search index,
+  // not in the repo (see fetchHubCatalog).
+  if (fullName.toLowerCase() === "zhuyansen/agent-skills-hub") {
+    const entries = await fetchHubCatalog(onProgress);
+    return {
+      kind: "list",
+      name: repo,
+      entries,
+      sourceStars: api.stargazers_count ?? 0,
+    };
+  }
+
+  // Structured catalog files first: they carry the full list with
+  // categories/descriptions that a README table usually truncates.
+  const structured: { file: string; parse: typeof parseCatalogCsv }[] = [
+    { file: "catalog.csv", parse: parseCatalogCsv },
+    { file: "skills_index.json", parse: parseSkillsIndexJson },
+  ];
+  for (const { file, parse } of structured) {
+    const res = await fetch(
+      `https://raw.githubusercontent.com/${owner}/${repo}/${branch}/${file}`,
+      { headers: { "User-Agent": "muse-skills-panel" } },
+    );
+    if (!res.ok) continue;
+    const entries = parse(await res.text(), owner, repo, branch);
+    if (entries.length >= 3)
+      return { kind: "list", name: repo, entries, sourceStars: api.stargazers_count ?? 0 };
+  }
+
+  let entries: CatalogDraft[] = [];
+  for (const file of ["README.zh-CN.md", "README.md", "readme.md"]) {
+    const res = await fetch(
+      `https://raw.githubusercontent.com/${owner}/${repo}/${branch}/${file}`,
+      { headers: { "User-Agent": "muse-skills-panel" } },
+    );
+    if (!res.ok) continue;
+    const md = await res.text();
+    entries = parseCatalogMarkdown(md, owner, repo, branch);
+    if (entries.length >= 3) break;
+  }
+
+  if (entries.length >= 3) {
+    return { kind: "list", name: repo, entries, sourceStars: api.stargazers_count ?? 0 };
+  }
+  const stars = api.stargazers_count ?? 0;
+  return {
+    kind: "single",
+    name: repo,
+    sourceStars: stars,
+    entries: [
+      {
+        fullName,
+        repoName: repo,
+        url: `https://github.com/${fullName}`,
+        starsText: formatStars(stars),
+        starsNum: stars,
+        description: (api.description ?? "").slice(0, 500),
+        category: "单个仓库",
+        safety: "",
+        safetyUrl: "",
+      },
+    ],
+  };
+}
+
+async function storeCatalog(
+  ctx: Ctx,
+  sourceId: number,
+  entries: CatalogDraft[],
+  onProgress?: ProgressFn,
+) {
+  const db = ctx.db<typeof schema>();
+  // Carry over what the panel already worked out and a resync would
+  // otherwise wipe: Chinese descriptions (keyed by original text, so
+  // duplicates across sources share one translation) and star counts
+  // looked up on demand for entries whose source list carries none.
+  // Only this source's prior rows are loaded; translations are
+  // fetched by description index in chunks for small sources, or as
+  // one translated-text map for a huge source (61k descriptions
+  // would otherwise be 300+ IN queries).
+  const prior = await db
+    .select({
+      fullName: schema.catalogEntries.fullName,
+      starsText: schema.catalogEntries.starsText,
+      starsNum: schema.catalogEntries.starsNum,
+      starsCheckedAt: schema.catalogEntries.starsCheckedAt,
+    })
+    .from(schema.catalogEntries)
+    .where(eq(schema.catalogEntries.sourceId, sourceId));
+  const priorByName = new Map(prior.map((p) => [p.fullName.toLowerCase(), p]));
+  const zhByText = new Map<string, string>();
+  const descriptions = [...new Set(entries.map((e) => e.description).filter(Boolean))];
+  if (descriptions.length > 3000) {
+    const rows = await db
+      .select({
+        description: schema.catalogEntries.description,
+        descriptionZh: schema.catalogEntries.descriptionZh,
+      })
+      .from(schema.catalogEntries)
+      .where(ne(schema.catalogEntries.descriptionZh, ""));
+    for (const r of rows) {
+      if (!zhByText.has(r.description)) zhByText.set(r.description, r.descriptionZh);
+    }
+  } else {
+    for (let i = 0; i < descriptions.length; i += 200) {
+      const chunk = descriptions.slice(i, i + 200);
+      const rows = await db
+        .select({
+          description: schema.catalogEntries.description,
+          descriptionZh: schema.catalogEntries.descriptionZh,
+        })
+        .from(schema.catalogEntries)
+        .where(
+          and(
+            inArray(schema.catalogEntries.description, chunk),
+            ne(schema.catalogEntries.descriptionZh, ""),
+          ),
+        );
+      for (const r of rows) zhByText.set(r.description, r.descriptionZh);
+    }
+  }
+  await db
+    .delete(schema.catalogEntries)
+    .where(eq(schema.catalogEntries.sourceId, sourceId));
+  // Chunked insert with progress: a 61k-entry source lands
+  // progressively (rows are queryable as they arrive) and the panel
+  // progress bar advances instead of one long silent write.
+  await onProgress?.("入库", 0, entries.length);
+  for (let i = 0; i < entries.length; i += 250) {
+    const chunk = entries.slice(i, i + 250).map((e) => {
+      const old = priorByName.get(e.fullName.toLowerCase());
+      const keepOldStars = !e.starsText && !!old?.starsText;
+      const descriptionZh = zhByText.get(e.description) ?? "";
+      const { searchExtra: _searchExtra, skipBacklogTranslate: _skip, ...row } = e;
+      return {
+        sourceId,
+        ...row,
+        starsText: keepOldStars ? (old?.starsText ?? "") : e.starsText,
+        starsNum: keepOldStars ? (old?.starsNum ?? 0) : e.starsNum,
+        starsCheckedAt: old?.starsCheckedAt ?? null,
+        descriptionZh,
+        // Precomputed query index (fit / category label / search
+        // blob) so search-filter-sort-paginate runs in SQL.
+        ...catalogIndexFields(e, descriptionZh),
+      };
+    });
+    if (chunk.length) await db.insert(schema.catalogEntries).values(chunk);
+    await onProgress?.("入库", Math.min(i + 250, entries.length), entries.length);
+    // Let concurrent panel queries interleave between chunks.
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  }
+}
+
+async function syncSourceById(
+  ctx: Ctx,
+  sourceId: number,
+): Promise<{ ok: boolean; count: number; error: string | null }> {
+  const db = ctx.db<typeof schema>();
+  const [source] = await db
+    .select()
+    .from(schema.sources)
+    .where(eq(schema.sources.id, sourceId));
+  if (!source) return { ok: false, count: 0, error: "源不存在。" };
+  const parsed = parseGithubUrl(source.url);
+  if (!parsed) return { ok: false, count: 0, error: "源链接无法解析。" };
+  // One catalog sync at a time: a 61k-entry import and another sync
+  // interleaving delete/insert chunks (and progress writes) would
+  // corrupt each other's progress and claims recompute.
+  const active = await readSyncProgress(ctx);
+  if (active) {
+    return {
+      ok: false,
+      count: source.entryCount,
+      error: `${active.ownerRepo} 正在同步（${active.phase}），等它完成再同步这个源。`,
+    };
+  }
+  const onProgress = syncProgressWriter(ctx, source.ownerRepo);
+  try {
+    await onProgress("拉取目录", 0, 0);
+    const { kind, entries, sourceStars } = await fetchSourceCatalog(
+      parsed.owner,
+      parsed.repo,
+      onProgress,
+    );
+    await storeCatalog(ctx, sourceId, entries, onProgress);
+    await onProgress("整理索引", entries.length, entries.length);
+    await recomputeClaims(ctx);
+    await db
+      .update(schema.sources)
+      .set({
+        kind,
+        entryCount: entries.length,
+        starsNum: sourceStars,
+        starsCheckedAt: new Date(),
+        lastSyncedAt: new Date(),
+        syncError: null,
+      })
+      .where(eq(schema.sources.id, sourceId));
+    await clearSyncProgress(ctx);
+    return { ok: true, count: entries.length, error: null };
+  } catch (e) {
+    const message = e instanceof Error ? e.message : "同步失败。";
+    await db
+      .update(schema.sources)
+      .set({ syncError: message })
+      .where(eq(schema.sources.id, sourceId));
+    await clearSyncProgress(ctx);
+    return { ok: false, count: source.entryCount, error: message };
+  }
+}
+
+// ---------- On-demand GitHub star lookup ----------
+// The structured sources (catalog.csv / skills_index.json) carry no
+// per-skill star count, and their skills live in subdirectories of
+// the source repo — GitHub stars belong to a repo, not a directory.
+// So for the rows actually on screen: a standalone-repo entry gets
+// its own repo's stars fetched; a subdirectory entry gets its source
+// repo's stars (one call per source), displayed labeled 源仓库 and
+// never counted into the entry's own starsNum, so 星数优先 sorting
+// is not flooded by one big source repo.
+
+type RepoStars =
+  | { status: "ok"; stars: number }
+  | { status: "notfound" }
+  | { status: "ratelimited" }
+  | { status: "error" };
+
+async function fetchRepoStars(owner: string, repo: string): Promise<RepoStars> {
+  try {
+    const res = await fetch(`https://api.github.com/repos/${owner}/${repo}`, {
+      headers: GH_HEADERS,
+    });
+    if (res.status === 404) return { status: "notfound" };
+    if (res.status === 403 || res.status === 429) return { status: "ratelimited" };
+    if (!res.ok) return { status: "error" };
+    const api = (await res.json()) as { stargazers_count?: number };
+    return { status: "ok", stars: api.stargazers_count ?? 0 };
+  } catch {
+    return { status: "error" };
+  }
+}
+
+function parseEntryUrl(url: string): { owner: string; repo: string; subdir: boolean } | null {
+  const m = url.match(/github\.com\/([\w.-]+)\/([\w.-]+?)(\/tree\/.*)?\/?$/i);
+  if (!m || !m[1] || !m[2]) return null;
+  return { owner: m[1], repo: m[2], subdir: !!m[3] };
+}
+
+// ---------- Stars for locally inventoried (installed) skills ----------
+// The local inventory knows folders, not provenance: most custom
+// skills have no recorded source repo, so their cards showed no star
+// count even though the user downloaded them from GitHub. Resolve
+// each custom skill's repo in order of confidence and store the
+// result on the installed row:
+//   1. a recorded source_url (user-pasted link, the skill's own
+//      SKILL.md, or memory / install records when GitHub same-name
+//      search cannot determine the repo — labeled 来源：记忆/安装记录）,
+//   2. a matching catalog entry (standalone repo, else the source
+//      collection repo for a subdirectory entry),
+//   3. a strict same-name GitHub search: exactly one exact-name
+//      repo, or one that dominates the other exact-name repos
+//      (>= 50 stars and >= 10x the runner-up — the original vs its
+//      forks/copies). Anything else stays unresolved rather than
+//      guessing: the detail view says so and lets the user paste
+//      the source link, which then wins over every guess.
+// Unauthenticated GitHub limits shape the caps: core 60/hr, search
+// 10/min — so a call fetches at most 40 repos and 8 searches, and
+// the rest come back as pending for a later retry.
+
+type InstalledStarsUpdate = {
+  folder: string;
+  starsText: string;
+  starsNum: number;
+  starsRepo: string;
+  starsKind: string;
+  starsOrigin: string;
+  starsCheckedAt: string;
+};
+
+type SourceStarsUpdate = {
+  id: number;
+  starsNum: number;
+  starsText: string;
+  starsCheckedAt: string;
+};
+
+async function searchExactNameRepo(
+  folder: string,
+): Promise<
+  | { status: "ok"; repo: string; stars: number }
+  | { status: "unresolved" }
+  | { status: "ratelimited" }
+  | { status: "error" }
+> {
+  try {
+    const q = encodeURIComponent(`${folder} in:name`);
+    const res = await fetch(
+      `https://api.github.com/search/repositories?q=${q}&per_page=20&sort=stars&order=desc`,
+      { headers: GH_HEADERS },
+    );
+    if (res.status === 403 || res.status === 429) return { status: "ratelimited" };
+    if (!res.ok) return { status: "error" };
+    const api = (await res.json()) as {
+      items?: { name: string; full_name: string; stargazers_count: number }[];
+    };
+    const exact = (api.items ?? [])
+      .filter((i) => i.name.toLowerCase() === folder.toLowerCase())
+      .sort((a, b) => b.stargazers_count - a.stargazers_count);
+    const top = exact[0];
+    if (!top) return { status: "unresolved" };
+    const second = exact[1]?.stargazers_count ?? 0;
+    if (
+      exact.length === 1 ||
+      (top.stargazers_count >= 50 && top.stargazers_count >= 10 * Math.max(second, 1))
+    ) {
+      return { status: "ok", repo: top.full_name, stars: top.stargazers_count };
+    }
+    return { status: "unresolved" };
+  } catch {
+    return { status: "error" };
+  }
+}
+
+async function resolveInstalledStars(
+  ctx: Ctx,
+  folders: string[],
+): Promise<{
+  updates: InstalledStarsUpdate[];
+  sourceUpdates: SourceStarsUpdate[];
+  pendingFolders: string[];
+  rateLimited: boolean;
+}> {
+  const db = ctx.db<typeof schema>();
+  const empty = { updates: [], sourceUpdates: [], pendingFolders: [], rateLimited: false };
+  if (!folders.length) return empty;
+  const rows = await db
+    .select()
+    .from(schema.installedSkills)
+    .where(inArray(schema.installedSkills.folder, folders));
+  const now = new Date();
+  const staleKnown = now.getTime() - 7 * 24 * 60 * 60_000;
+  const staleUnresolved = now.getTime() - 30 * 24 * 60 * 60_000;
+  const todo = rows.filter((r) => {
+    if (r.sourceType !== "custom") return false;
+    if (!r.starsCheckedAt) return true;
+    return r.starsText
+      ? r.starsCheckedAt.getTime() < staleKnown
+      : r.starsCheckedAt.getTime() < staleUnresolved;
+  });
+  if (!todo.length) return empty;
+
+  // Catalog matches for the folders/names in play (same matching the
+  // client merge uses: repo name == folder/name, or URL == source).
+  const nameKeys = [
+    ...new Set(todo.flatMap((r) => [r.folder.toLowerCase(), r.name.toLowerCase()])),
+  ];
+  const urlKeys = [
+    ...new Set(
+      todo
+        .map((r) => r.sourceUrl.toLowerCase().replace(/\/$/, ""))
+        .filter((u) => u.length > 0),
+    ),
+  ];
+  const [catalogMatches, sourceRows] = await Promise.all([
+    db
+      .select()
+      .from(schema.catalogEntries)
+      .where(
+        or(
+          inArray(sql`lower(${schema.catalogEntries.repoName})`, nameKeys),
+          ...(urlKeys.length
+            ? [inArray(sql`lower(rtrim(${schema.catalogEntries.url}, '/'))`, urlKeys)]
+            : []),
+        ),
+      ),
+    db.select().from(schema.sources),
+  ]);
+  const sourcesById = new Map(sourceRows.map((s) => [s.id, s]));
+
+  type Job =
+    | { type: "copy"; stars: number; repo: string; kind: string; origin: string }
+    | {
+        type: "fetch";
+        owner: string;
+        repo: string;
+        kind: string;
+        origin: string;
+        sourceId?: number;
+      }
+    | { type: "search" };
+  const jobs = new Map<string, Job>();
+  for (const row of todo) {
+    const folderKey = row.folder.toLowerCase();
+    const nameKey = row.name.toLowerCase();
+    const sourceKey = row.sourceUrl.toLowerCase().replace(/\/$/, "");
+    const matches = catalogMatches.filter(
+      (c) =>
+        c.repoName.toLowerCase() === folderKey ||
+        c.repoName.toLowerCase() === nameKey ||
+        (sourceKey && c.url.toLowerCase().replace(/\/$/, "") === sourceKey),
+    );
+    const standalone = matches.filter((c) => !c.url.includes("/tree/"));
+    const subdir = matches.filter((c) => c.url.includes("/tree/"));
+
+    // Refresh of an already-resolved repo keeps its kind/origin,
+    // unless the recorded source is now known to come from memory /
+    // install records for that same repo — then the label follows.
+    if (row.starsText && row.starsRepo) {
+      const p = parseGithubUrl(row.starsRepo);
+      if (p) {
+        const src = row.sourceUrl ? parseGithubUrl(row.sourceUrl) : null;
+        const sameAsSource =
+          src &&
+          `${src.owner}/${src.repo}`.toLowerCase() ===
+            `${p.owner}/${p.repo}`.toLowerCase();
+        jobs.set(row.folder, {
+          type: "fetch",
+          owner: p.owner,
+          repo: p.repo,
+          kind: row.starsKind || "own",
+          origin:
+            sameAsSource && row.sourceOrigin === "memory"
+              ? "memory"
+              : row.starsOrigin || "search",
+        });
+        continue;
+      }
+    }
+    const fromSource = row.sourceUrl ? parseEntryUrl(row.sourceUrl) : null;
+    if (fromSource) {
+      jobs.set(row.folder, {
+        type: "fetch",
+        owner: fromSource.owner,
+        repo: fromSource.repo,
+        // A subdirectory link, or a repo whose name is not the
+        // skill's folder (collection repo like owner/collection
+        // holding one skill, or a renamed repo): the stars
+        // are the source repo's, labeled 源仓库 — never the skill's
+        // own in sorting.
+        kind:
+          fromSource.subdir ||
+          fromSource.repo.toLowerCase() !== row.folder.toLowerCase()
+            ? "source"
+            : "own",
+        origin: row.sourceOrigin === "memory" ? "memory" : "source_url",
+      });
+      continue;
+    }
+    const withStars = standalone
+      .filter((c) => c.starsText)
+      .sort((a, b) => b.starsNum - a.starsNum)[0];
+    if (withStars) {
+      jobs.set(row.folder, {
+        type: "copy",
+        stars: withStars.starsNum,
+        repo: withStars.fullName,
+        kind: "own",
+        origin: "catalog",
+      });
+      continue;
+    }
+    const unchecked = standalone.find((c) => !c.starsCheckedAt);
+    const uncheckedRepo = unchecked ? parseEntryUrl(unchecked.url) : null;
+    if (unchecked && uncheckedRepo) {
+      jobs.set(row.folder, {
+        type: "fetch",
+        owner: uncheckedRepo.owner,
+        repo: uncheckedRepo.repo,
+        kind: "own",
+        origin: "catalog",
+      });
+      continue;
+    }
+    const sub = subdir[0];
+    const subSource = sub ? sourcesById.get(sub.sourceId) : undefined;
+    // A subdirectory entry in a different repo than the list source:
+    // the parent repo is the skill's source repo, not the list's.
+    const subParent = sub ? parseEntryUrl(sub.url) : null;
+    if (
+      sub &&
+      subParent &&
+      subSource &&
+      `${subParent.owner}/${subParent.repo}`.toLowerCase() !==
+        subSource.ownerRepo.toLowerCase()
+    ) {
+      if (sub.starsText && sub.starsCheckedAt && sub.starsCheckedAt.getTime() >= staleKnown) {
+        jobs.set(row.folder, {
+          type: "copy",
+          stars: sub.starsNum,
+          repo: `${subParent.owner}/${subParent.repo}`,
+          kind: "source",
+          origin: "catalog",
+        });
+      } else {
+        jobs.set(row.folder, {
+          type: "fetch",
+          owner: subParent.owner,
+          repo: subParent.repo,
+          kind: "source",
+          origin: "catalog",
+        });
+      }
+      continue;
+    }
+    if (sub && subSource) {
+      if (subSource.starsCheckedAt && subSource.starsCheckedAt.getTime() >= staleKnown) {
+        jobs.set(row.folder, {
+          type: "copy",
+          stars: subSource.starsNum,
+          repo: subSource.ownerRepo,
+          kind: "source",
+          origin: "catalog",
+        });
+      } else {
+        const p = parseGithubUrl(subSource.url);
+        if (p) {
+          jobs.set(row.folder, {
+            type: "fetch",
+            owner: p.owner,
+            repo: p.repo,
+            kind: "source",
+            origin: "catalog",
+            sourceId: subSource.id,
+          });
+          continue;
+        }
+        jobs.set(row.folder, { type: "search" });
+      }
+      continue;
+    }
+    jobs.set(row.folder, { type: "search" });
+  }
+
+  const updates: InstalledStarsUpdate[] = [];
+  const sourceUpdates: SourceStarsUpdate[] = [];
+  const pendingFolders: string[] = [];
+  let rateLimited = false;
+
+  const apply = async (
+    folder: string,
+    stars: number | null,
+    repo: string,
+    kind: string,
+    origin: string,
+  ) => {
+    const starsText = stars === null ? "" : formatStars(stars);
+    await db
+      .update(schema.installedSkills)
+      .set({
+        starsNum: stars ?? 0,
+        starsText,
+        starsRepo: repo,
+        starsKind: kind,
+        starsOrigin: origin,
+        starsCheckedAt: now,
+      })
+      .where(eq(schema.installedSkills.folder, folder));
+    updates.push({
+      folder,
+      starsText,
+      starsNum: stars ?? 0,
+      starsRepo: repo,
+      starsKind: kind,
+      starsOrigin: origin,
+      starsCheckedAt: now.toISOString(),
+    });
+  };
+
+  // Copies need no GitHub call.
+  for (const [folder, job] of jobs) {
+    if (job.type === "copy") await apply(folder, job.stars, job.repo, job.kind, job.origin);
+  }
+
+  // Repo fetches, deduped by repo, capped, a few at a time; a
+  // rate-limit response leaves the rest unchecked (pending).
+  const fetchJobs = new Map<
+    string,
+    { owner: string; repo: string; folders: { folder: string; kind: string; origin: string; sourceId?: number }[] }
+  >();
+  for (const [folder, job] of jobs) {
+    if (job.type !== "fetch") continue;
+    const key = `${job.owner}/${job.repo}`.toLowerCase();
+    const entry = fetchJobs.get(key) ?? { owner: job.owner, repo: job.repo, folders: [] };
+    entry.folders.push({ folder, kind: job.kind, origin: job.origin, sourceId: job.sourceId });
+    fetchJobs.set(key, entry);
+  }
+  const fetchList = [...fetchJobs.values()];
+  const fetchNow = fetchList.slice(0, 40);
+  for (const job of fetchList.slice(40)) {
+    for (const f of job.folders) pendingFolders.push(f.folder);
+  }
+  let nextFetch = 0;
+  const fetchWorkers = Array.from({ length: Math.min(5, fetchNow.length) }, async () => {
+    while (nextFetch < fetchNow.length) {
+      const job = fetchNow[nextFetch++];
+      if (!job) break;
+      if (rateLimited) {
+        for (const f of job.folders) pendingFolders.push(f.folder);
+        continue;
+      }
+      const result = await fetchRepoStars(job.owner, job.repo);
+      if (result.status === "ratelimited") {
+        rateLimited = true;
+        for (const f of job.folders) pendingFolders.push(f.folder);
+        continue;
+      }
+      if (result.status === "error") continue; // stays unchecked; next view retries
+      for (const f of job.folders) {
+        if (result.status === "ok") {
+          await apply(f.folder, result.stars, `${job.owner}/${job.repo}`, f.kind, f.origin);
+          if (f.sourceId !== undefined) {
+            await db
+              .update(schema.sources)
+              .set({ starsNum: result.stars, starsCheckedAt: now })
+              .where(eq(schema.sources.id, f.sourceId));
+            sourceUpdates.push({
+              id: f.sourceId,
+              starsNum: result.stars,
+              starsText: formatStars(result.stars),
+              starsCheckedAt: now.toISOString(),
+            });
+          }
+        } else {
+          // Repo gone/renamed: keep the repo name so the detail view
+          // can say which link went dead, clear the count.
+          await apply(f.folder, null, `${job.owner}/${job.repo}`, f.kind, f.origin);
+        }
+      }
+    }
+  });
+  await Promise.all(fetchWorkers);
+
+  // Same-name searches: the tightest quota (10/min), so at most 8
+  // per call, sequential; the rest wait for the client's retry.
+  const searchFolders = [...jobs.entries()]
+    .filter(([, job]) => job.type === "search")
+    .map(([folder]) => folder);
+  for (const folder of searchFolders.slice(8)) pendingFolders.push(folder);
+  for (const folder of searchFolders.slice(0, 8)) {
+    if (rateLimited) {
+      pendingFolders.push(folder);
+      continue;
+    }
+    const result = await searchExactNameRepo(folder);
+    if (result.status === "ratelimited") {
+      rateLimited = true;
+      pendingFolders.push(folder);
+    } else if (result.status === "ok") {
+      await apply(folder, result.stars, result.repo, "own", "search");
+    } else if (result.status === "unresolved") {
+      await apply(folder, null, "", "", "unresolved");
+    }
+    // "error" leaves the row unchecked for a later view.
+  }
+
+  return { updates, sourceUpdates, pendingFolders, rateLimited };
+}
+
+// One-time fill of the MEMORY_SOURCES provenance into installed
+// rows whose source_url is still empty, then star resolution for the
+// filled rows. The meta flag makes it one-time: a source the user
+// later clears or replaces in the panel is never re-filled. Rows the
+// user (or an earlier scan) already filled are untouched.
+async function applyMemorySources(ctx: Ctx): Promise<{
+  filled: number;
+  resolved: number;
+  pending: number;
+  rateLimited: boolean;
+}> {
+  const db = ctx.db<typeof schema>();
+  const meta = await getMeta(ctx);
+  if (meta["memory_sources_seeded"] === "1") {
+    return { filled: 0, resolved: 0, pending: 0, rateLimited: false };
+  }
+  const rows = await db
+    .select()
+    .from(schema.installedSkills)
+    .where(eq(schema.installedSkills.sourceType, "custom"));
+  if (!rows.length) {
+    // Inventory not seeded yet; leave the flag unset so a later run
+    // (post-submit retry, daily refresh) can still fill.
+    return { filled: 0, resolved: 0, pending: 0, rateLimited: false };
+  }
+  const filledFolders: string[] = [];
+  for (const row of rows) {
+    if (row.sourceUrl) continue;
+    const repo = MEMORY_SOURCES[row.folder] ?? MEMORY_SOURCES[row.folder.toLowerCase()];
+    if (!repo) continue;
+    await db
+      .update(schema.installedSkills)
+      .set({
+        sourceUrl: `https://github.com/${repo}`,
+        sourceOrigin: "memory",
+        // Clear any earlier guess/unresolved mark so the next lookup
+        // resolves stars from this recorded source.
+        starsNum: 0,
+        starsText: "",
+        starsRepo: "",
+        starsKind: "",
+        starsOrigin: "",
+        starsCheckedAt: null,
+      })
+      .where(eq(schema.installedSkills.folder, row.folder));
+    filledFolders.push(row.folder);
+  }
+  if (filledFolders.length) await recomputeClaims(ctx);
+  await setMeta(ctx, "memory_sources_seeded", "1");
+  // Trigger star resolution now (bounded per call; a second round
+  // drains the remainder unless GitHub rate-limits, in which case
+  // the unchecked rows resolve on view / daily refresh).
+  let resolved = 0;
+  let pending = filledFolders;
+  let rateLimited = false;
+  for (let round = 0; round < 2 && pending.length; round++) {
+    const result = await resolveInstalledStars(ctx, pending);
+    resolved += result.updates.length;
+    pending = result.pendingFolders;
+    rateLimited = result.rateLimited;
+    if (rateLimited) break;
+  }
+  return { filled: filledFolders.length, resolved, pending: pending.length, rateLimited };
+}
+
+async function spawnInventory(ctx: Ctx): Promise<boolean> {
+  const token = crypto.randomUUID();
+  await setMeta(ctx, "inventory_token", token);
+  await setMeta(ctx, "inventory_status", "running");
+  await setMeta(ctx, "inventory_requested_at", new Date().toISOString());
+  const result = await ctx.agent.spawnTask(
+    [
+      "任务：只读重新盘点用户已安装的 Muse skills，并把结果存回 Skills管理面板（artifact slug: skillsguan-li-mian-ban）。",
+      "步骤：",
+      "1. 运行 `python3 ~/workspace/custom-skills/muse-skill-manager/scripts/inventory.py --json /tmp/skill-panel-inventory.json`（只读扫描 /opt/muse/skills 与 ~/workspace/custom-skills，不要修改、移动或删除任何技能文件）。",
+      "2. 读取生成的 JSON，把 skills 数组逐条映射为 saveInventory 的 skills 参数：name、folder、source_type、category、intro（截断到 400 字）、intro_zh（截断到 400 字）、source_url、source_origin、health、health_reasons、skill_md_bytes、has_scripts、has_references、has_templates、mentions_key_or_payment、call_example；同时传 overlap_candidates（summary.overlap_candidates）、extras（summary.extras）、generated_at（summary.generated_at）。source_url 为空的自定义 skill，再读它自己的 SKILL.md：若里面有 github.com/<owner>/<repo> 链接且 repo 名与 folder 相同（或链接是 .../tree/<分支>/.../<folder> 形式的子目录链接），把该链接填为 source_url、source_origin 填 \"inventory\"（面板靠它显示 GitHub 星数）；对不上的链接不要填，宁缺毋滥。",
+      "3. 上一步仍没找到来源的自定义 skill，再从记忆和安装记录里查来源（这类 skill 常在合集仓库的子目录里或改过名，GitHub 同名搜索认不准）：用 muse.memory_search 以 folder 名（和 skill 名）检索，必要时读 ~/MEMORY.md 与 ~/memory/scenes/ 下的相关文件。只有当记忆/安装记录里明确写了这个 skill 的来源仓库（github.com/<owner>/<repo> 链接，或安装记录点名的 owner/repo）时才填：source_url 填 https://github.com/<owner>/<repo>（在合集子目录里的就填合集仓库根链接），source_origin 填 \"memory\"，面板会标明「来源：记忆/安装记录」且用户可改。记忆里没写、写法含糊或有多个候选对不准的，一律留空，不要按名字相似猜仓库。面板里已经存下的来源链接服务端会自动保留，不必重复查。",
+      `4. 用 artifact.invoke_action 调用 slug=skillsguan-li-mian-ban 的 saveInventory action 保存，参数里必须带 token: "${token}"（一次性校验令牌，不要外传）。不要编造使用频率或链接，查不到的字段留空。`,
+      "完成后简短汇报盘点总数即可。",
+    ].join("\n"),
+    { expectsAction: "saveInventory", dedupeKey: "skills-panel-inventory" },
+  );
+  if (!result.ok) {
+    await setMeta(ctx, "inventory_status", "failed");
+    return false;
+  }
+  return true;
+}
+
+// ---------- Chinese description translation ----------
+// The structured sources publish English descriptions. Translate them
+// once, store the Chinese next to the original, and display Chinese
+// first (the original stays visible in the detail view). Visible rows
+// translate on demand; a bounded backlog drain works through the rest.
+
+const translationSchema = z.object({
+  items: z.array(
+    z.object({ i: z.number().int(), zh: z.string().max(800) }),
+  ),
+});
+
+async function translateChunk(
+  ctx: Ctx,
+  texts: string[],
+): Promise<Map<string, string>> {
+  const out = new Map<string, string>();
+  if (!texts.length) return out;
+  const result = await ctx.inference.complete(
+    [
+      `把下面 ${texts.length} 条 skill 简介逐条译成简洁的中文，一条对应一条，顺序和编号不要变。`,
+      "要求：只翻译不增删信息；专有名词、产品名、平台名和 API、ERP、POS、SEO 这类技术缩写保留原文；译文一句话说清这个 skill 是干什么的，不要加「这个技能」之类的废话。",
+      JSON.stringify(texts.map((text, i) => ({ i, text }))),
+    ].join("\n"),
+    { schema: translationSchema, timeout_secs: 180 },
+  );
+  for (const item of result.items) {
+    const original = texts[item.i];
+    const zh = item.zh.trim().slice(0, 400);
+    if (original && zh && !needsZh(zh)) out.set(original, zh);
+  }
+  return out;
+}
+
+async function translateTexts(
+  ctx: Ctx,
+  texts: string[],
+): Promise<Map<string, string>> {
+  const chunks: string[][] = [];
+  for (let i = 0; i < texts.length; i += 50) chunks.push(texts.slice(i, i + 50));
+  const merged = new Map<string, string>();
+  let next = 0;
+  const workers = Array.from({ length: Math.min(8, chunks.length) }, async () => {
+    while (next < chunks.length) {
+      const chunk = chunks[next++];
+      if (!chunk) break;
+      try {
+        const translated = await translateChunk(ctx, chunk);
+        for (const [k, v] of translated) merged.set(k, v);
+      } catch {
+        // One failed chunk leaves its texts pending for a later retry.
+      }
+    }
+  });
+  await Promise.all(workers);
+  return merged;
+}
+
+async function applyTranslations(ctx: Ctx, translated: Map<string, string>) {
+  const db = ctx.db<typeof schema>();
+  // One batch instead of three awaited updates per text (a 400-text
+  // round was 1200 sequential writes); the description index keeps
+  // each catalog update from scanning the whole table.
+  const statements: BatchItem<"sqlite">[] = [];
+  for (const [original, zh] of translated) {
+    statements.push(
+      db
+        .update(schema.catalogEntries)
+        .set({
+          descriptionZh: zh,
+          searchText: sql`${schema.catalogEntries.searchText} || ' ' || ${zh.toLowerCase()}`,
+        })
+        .where(
+          and(
+            eq(schema.catalogEntries.description, original),
+            eq(schema.catalogEntries.descriptionZh, ""),
+          ),
+        ),
+      db
+        .update(schema.installedSkills)
+        .set({ introZh: zh })
+        .where(
+          and(eq(schema.installedSkills.intro, original), eq(schema.installedSkills.introZh, "")),
+        ),
+      db
+        .update(schema.installedSkills)
+        .set({ introZh: zh })
+        .where(eq(schema.installedSkills.introZh, original)),
+    );
+  }
+  for (let i = 0; i < statements.length; i += 200) {
+    const chunk = statements.slice(i, i + 200);
+    const [first, ...rest] = chunk;
+    if (first) await db.batch([first, ...rest]);
+  }
+}
+
+type TranslationState = {
+  total: number;
+  done: number;
+  pendingTexts: string[];
+};
+
+async function translationState(ctx: Ctx): Promise<TranslationState> {
+  const db = ctx.db<typeof schema>();
+  // Indexed counts over desc_needs_zh instead of scanning every
+  // description; pending texts are capped at one drain round (400
+  // distinct), the next round re-queries.
+  const [countRows, pendingRows, installedRows] = await Promise.all([
+    db.all(
+      sql`SELECT
+            coalesce(SUM(desc_needs_zh), 0) AS total,
+            coalesce(SUM(CASE WHEN desc_needs_zh = 1 AND description_zh <> '' THEN 1 ELSE 0 END), 0) AS done
+          FROM catalog_entries`,
+    ) as Promise<{ total: number; done: number }[]>,
+    // Highest-starred first: the backlog eats the head of the
+    // catalog users actually browse before the long tail.
+    db.all(
+      sql`SELECT description FROM catalog_entries
+          WHERE desc_needs_zh = 1 AND description_zh = ''
+          GROUP BY description ORDER BY MAX(stars_num) DESC LIMIT 400`,
+    ) as Promise<{ description: string }[]>,
+    db
+      .select({ intro: schema.installedSkills.intro, introZh: schema.installedSkills.introZh })
+      .from(schema.installedSkills),
+  ]);
+  let total = countRows[0]?.total ?? 0;
+  const done = countRows[0]?.done ?? 0;
+  const pending = new Set(pendingRows.map((r) => r.description));
+  for (const row of installedRows) {
+    const source = needsZh(row.introZh) ? row.introZh : row.introZh ? "" : row.intro;
+    if (!source || !needsZh(source)) continue;
+    total += 1;
+    pending.add(source);
+  }
+  return { total, done, pendingTexts: [...pending] };
+}
+
+// Counts-only variant for getPanel: the shell only displays
+// total/done/pending, so opening the panel must not pay for the
+// pending-texts GROUP BY over the whole catalog.
+async function translationCounts(
+  ctx: Ctx,
+): Promise<{ total: number; done: number }> {
+  const db = ctx.db<typeof schema>();
+  const [countRows, installedRows] = await Promise.all([
+    db.all(
+      sql`SELECT
+            coalesce(SUM(desc_needs_zh), 0) AS total,
+            coalesce(SUM(CASE WHEN desc_needs_zh = 1 AND description_zh <> '' THEN 1 ELSE 0 END), 0) AS done
+          FROM catalog_entries`,
+    ) as Promise<{ total: number; done: number }[]>,
+    db
+      .select({ intro: schema.installedSkills.intro, introZh: schema.installedSkills.introZh })
+      .from(schema.installedSkills),
+  ]);
+  let total = countRows[0]?.total ?? 0;
+  for (const row of installedRows) {
+    const source = needsZh(row.introZh) ? row.introZh : row.introZh ? "" : row.intro;
+    if (source && needsZh(source)) total += 1;
+  }
+  return { total, done: countRows[0]?.done ?? 0 };
+}
+
+async function drainTranslationBacklog(
+  ctx: Ctx,
+  rounds: number,
+): Promise<{
+  translated: number;
+  pending: number;
+  busy: boolean;
+  translations: { original: string; zh: string }[];
+}> {
+  const meta = await getMeta(ctx);
+  const startedAt = Number(meta["translation_started_at"] ?? 0);
+  if (meta["translation_status"] === "running" && Date.now() - startedAt < 12 * 60_000) {
+    const state = await translationState(ctx);
+    return { translated: 0, pending: state.total - state.done, busy: true, translations: [] };
+  }
+  await setMeta(ctx, "translation_status", "running");
+  await setMeta(ctx, "translation_started_at", String(Date.now()));
+  const all = new Map<string, string>();
+  try {
+    for (let round = 0; round < rounds; round++) {
+      const state = await translationState(ctx);
+      const batch = state.pendingTexts.slice(0, 400);
+      if (!batch.length) break;
+      const result = await translateTexts(ctx, batch);
+      if (!result.size) break;
+      await applyTranslations(ctx, result);
+      for (const [k, v] of result) all.set(k, v);
+    }
+  } finally {
+    await setMeta(ctx, "translation_status", "idle");
+  }
+  const state = await translationState(ctx);
+  // No invalidateQueries: the caller patches its cached panel with the
+  // returned translations instead of refetching the whole catalog.
+  // (refreshAll invalidates once after its own drain.)
+  return {
+    translated: all.size,
+    pending: state.total - state.done,
+    busy: false,
+    translations: [...all].map(([original, zh]) => ({ original, zh })),
+  };
+}
+
+// ---------- Actions ----------
+
+async function dbStaleCatalogStars(ctx: Ctx) {
+  const staleBefore = new Date(Date.now() - 7 * 24 * 60 * 60_000);
+  return ctx
+    .db<typeof schema>()
+    .select({ id: schema.catalogEntries.id, url: schema.catalogEntries.url })
+    .from(schema.catalogEntries)
+    .where(
+      and(
+        ne(schema.catalogEntries.starsText, ""),
+        sql`${schema.catalogEntries.starsCheckedAt} IS NOT NULL AND ${schema.catalogEntries.starsCheckedAt} < ${staleBefore.getTime()}`,
+        sql`instr(${schema.catalogEntries.url}, '/tree/') = 0`,
+      ),
+    )
+    .orderBy(asc(schema.catalogEntries.starsCheckedAt))
+    .limit(40);
+}
+
+const sourceSchema = z.object({
+  id: z.number(),
+  name: z.string(),
+  url: z.string(),
+  ownerRepo: z.string(),
+  kind: z.string(),
+  entryCount: z.number(),
+  starsNum: z.number(),
+  starsText: z.string(),
+  starsCheckedAt: z.string().nullable(),
+  lastSyncedAt: z.string().nullable(),
+  syncError: z.string().nullable(),
+});
+
+const installedSchema = z.object({
+  id: z.number(),
+  name: z.string(),
+  folder: z.string(),
+  sourceType: z.string(),
+  category: z.string(),
+  intro: z.string(),
+  introZh: z.string(),
+  sourceUrl: z.string(),
+  sourceOrigin: z.string(),
+  health: z.string(),
+  healthReasons: z.array(z.string()),
+  skillMdBytes: z.number(),
+  hasScripts: z.boolean(),
+  hasReferences: z.boolean(),
+  hasTemplates: z.boolean(),
+  mentionsKey: z.boolean(),
+  callExample: z.string(),
+  starsText: z.string(),
+  starsNum: z.number(),
+  starsRepo: z.string(),
+  starsKind: z.string(),
+  starsOrigin: z.string(),
+  starsCheckedAt: z.string().nullable(),
+});
+
+const catalogSchema = z.object({
+  id: z.number(),
+  sourceId: z.number(),
+  fullName: z.string(),
+  repoName: z.string(),
+  url: z.string(),
+  starsText: z.string(),
+  starsNum: z.number(),
+  starsCheckedAt: z.string().nullable(),
+  description: z.string(),
+  descriptionZh: z.string(),
+  category: z.string(),
+  safety: z.string(),
+  safetyUrl: z.string(),
+});
+
+const fitCountsSchema = z.object({
+  fit: z.number(),
+  caution: z.number(),
+  unfit: z.number(),
+});
+
+const tabAggregateSchema = z.object({
+  count: z.number(),
+  categories: z.array(
+    z.object({ category: z.string(), label: z.string(), count: z.number() }),
+  ),
+  fit: fitCountsSchema,
+});
+
+// Panel shell: sources, pre-aggregated counts (stats + per-tab
+// category/fit counts) and meta. Deliberately no catalog rows — the
+// list itself pages through queryItems, so opening the panel costs
+// the same whether the catalog holds 8k or 267k entries.
+const panelResponse = z.object({
+  sources: z.array(sourceSchema),
+  installedFolders: z.array(z.string()),
+  stats: z.object({
+    installed: z.number(),
+    custom: z.number(),
+    system: z.number(),
+    catalog: z.number(),
+    uninstalled: z.number(),
+    want: z.number(),
+    fitUninstalled: fitCountsSchema,
+  }),
+  tabs: z.object({
+    all: tabAggregateSchema,
+    installed: tabAggregateSchema,
+    uninstalled: tabAggregateSchema,
+    want: tabAggregateSchema,
+  }),
+  meta: z.object({
+    lastInventoryAt: z.string().nullable(),
+    inventoryStatus: z.string(),
+    overlap: z.array(
+      z.object({ topic: z.string(), skills: z.array(z.string()) }),
+    ),
+    extras: z.object({
+      cronJobs: z.array(z.string()),
+      globalRuleFiles: z.array(z.string()),
+    }),
+    translation: z.object({
+      total: z.number(),
+      done: z.number(),
+      pending: z.number(),
+      status: z.string(),
+    }),
+    // Live catalog-sync progress (large sources import chunk by
+    // chunk); null when no sync is running.
+    syncProgress: z
+      .object({
+        ownerRepo: z.string(),
+        phase: z.string(),
+        done: z.number(),
+        total: z.number(),
+        startedAt: z.string(),
+      })
+      .nullable(),
+  }),
+});
+
+const itemSchema = z.object({
+  key: z.string(),
+  name: z.string(),
+  fullName: z.string(),
+  url: z.string(),
+  category: z.string(),
+  catLabel: z.string(),
+  description: z.string(),
+  installed: installedSchema.nullable(),
+  catalog: catalogSchema.nullable(),
+  mark: z
+    .object({
+      key: z.string(),
+      starred: z.boolean(),
+      wantInstall: z.boolean(),
+      note: z.string(),
+    })
+    .nullable(),
+  sourceStars: z.number(),
+  fit: z.enum(["fit", "caution", "unfit"]),
+  fitReasons: z.array(z.string()),
+});
+
+export const Actions = {
+  getPanel: defineAction({
+    description: "Returns the panel shell: sources, pre-aggregated stats and per-tab category/fit counts, and panel meta. Catalog rows themselves page through queryItems.",
+    request: z.object({}),
+    response: panelResponse,
+    async handler(ctx): Promise<z.infer<typeof panelResponse>> {
+      // Read-only fast path, one meta load shared by every step.
+      // While a source sync is importing, serve the cached aggregates
+      // (live totals overlay below) instead of recomputing/writing
+      // them against the chunk inserts — opening the panel mid-import
+      // used to hang until it errored.
+      const meta = await getMeta(ctx);
+      await ensureCatalogIndex(ctx, meta);
+      const syncProgress = await readSyncProgress(ctx, meta);
+      const db = ctx.db<typeof schema>();
+      const [sourceRows, installedRows, aggregates, translation] =
+        await Promise.all([
+          db.select().from(schema.sources).orderBy(asc(schema.sources.id)),
+          db
+            .select({ folder: schema.installedSkills.folder })
+            .from(schema.installedSkills),
+          getAggregates(ctx, { serveStale: !!syncProgress, meta }),
+          translationCounts(ctx),
+        ]);
+      let overlap: { topic: string; skills: string[] }[] = [];
+      try {
+        const parsed = JSON.parse(meta["overlap"] ?? "[]") as unknown;
+        if (Array.isArray(parsed)) {
+          overlap = parsed
+            .filter(
+              (o): o is { topic: string; skills: string[] } =>
+                !!o && typeof o === "object" && "topic" in o && "skills" in o,
+            )
+            .map((o) => ({
+              topic: String(o.topic),
+              skills: Array.isArray(o.skills) ? o.skills.map(String) : [],
+            }));
+        }
+      } catch {
+        overlap = [];
+      }
+      let extras = { cronJobs: [] as string[], globalRuleFiles: [] as string[] };
+      try {
+        const parsed = JSON.parse(meta["extras"] ?? "{}") as {
+          cron_jobs?: unknown;
+          global_rule_files?: unknown;
+        };
+        extras = {
+          cronJobs: Array.isArray(parsed.cron_jobs) ? parsed.cron_jobs.map(String) : [],
+          globalRuleFiles: Array.isArray(parsed.global_rule_files)
+            ? parsed.global_rule_files.map(String)
+            : [],
+        };
+      } catch {
+        // keep empty extras
+      }
+      // While a source imports chunk by chunk, the pre-aggregated
+      // counts lag until it finishes. Overlay live counts so the
+      // catalog/tab numbers visibly grow as rows land (category/fit
+      // breakdowns catch up at completion). Two indexed COUNTs, only
+      // during a sync.
+      let stats = aggregates.stats;
+      let tabs = aggregates.tabs;
+      if (syncProgress) {
+        const liveRows = (await db.all(
+          sql`SELECT COUNT(*) AS catalog,
+                     coalesce(SUM(installed_id IS NOT NULL), 0) AS claimed
+              FROM catalog_entries`,
+        )) as { catalog: number; claimed: number }[];
+        const liveCatalog = liveRows[0]?.catalog ?? stats.catalog;
+        const claimed = liveRows[0]?.claimed ?? 0;
+        const unclaimedInstalled = Math.max(0, stats.installed - claimed);
+        stats = {
+          ...stats,
+          catalog: liveCatalog,
+          uninstalled: Math.max(0, liveCatalog - claimed),
+        };
+        tabs = {
+          ...tabs,
+          all: { ...tabs.all, count: liveCatalog + unclaimedInstalled },
+          uninstalled: { ...tabs.uninstalled, count: stats.uninstalled },
+        };
+      }
+      return {
+        sources: sourceRows.map((s) => ({
+          id: s.id,
+          name: s.name,
+          url: s.url,
+          ownerRepo: s.ownerRepo,
+          kind: s.kind,
+          // The importing source shows rows landed so far.
+          entryCount:
+            syncProgress && syncProgress.ownerRepo === s.ownerRepo
+              ? syncProgress.done
+              : s.entryCount,
+          starsNum: s.starsNum,
+          starsText: s.starsCheckedAt ? formatStars(s.starsNum) : "",
+          starsCheckedAt: s.starsCheckedAt ? s.starsCheckedAt.toISOString() : null,
+          lastSyncedAt: s.lastSyncedAt ? s.lastSyncedAt.toISOString() : null,
+          syncError: s.syncError,
+        })),
+        installedFolders: installedRows.map((r) => r.folder),
+        stats,
+        tabs,
+        meta: {
+          lastInventoryAt: meta["last_inventory_at"] ?? null,
+          inventoryStatus: meta["inventory_status"] ?? "idle",
+          overlap,
+          extras,
+          translation: {
+            total: translation.total,
+            done: translation.done,
+            pending: translation.total - translation.done,
+            status: meta["translation_status"] ?? "idle",
+          },
+          syncProgress,
+        },
+      };
+    },
+  }),
+
+  queryItems: defineAction({
+    description: "One page of the unified skill list with server-side search, tab/category/source/fit filtering and star/name sorting; returns the page plus the filtered total.",
+    request: z.object({
+      tab: z.enum(["all", "installed", "uninstalled", "want"]).default("all"),
+      q: z.string().max(200).default(""),
+      category: z.string().max(100).default(""),
+      source: z.string().max(50).default(""),
+      fit: z.enum(["", "fit", "caution", "unfit"]).default(""),
+      sort: z.enum(["stars", "name"]).default("stars"),
+      offset: z.number().int().min(0).max(1_000_000).default(0),
+      limit: z.number().int().min(1).max(1200).default(60),
+    }),
+    response: z.object({
+      total: z.number(),
+      items: z.array(itemSchema),
+    }),
+    async handler(ctx, args) {
+      await ensureCatalogIndex(ctx);
+      return queryItems(ctx, args);
+    },
+  }),
+
+  getFilterCounts: defineAction({
+    description: "Faceted counts for the category/source/fit filter sheets: each option's count reflects the current tab, search and other active filters (not its own dimension), and zero-count options are omitted.",
+    request: z.object({
+      tab: z.enum(["all", "installed", "uninstalled", "want"]).default("all"),
+      q: z.string().max(200).default(""),
+      category: z.string().max(100).default(""),
+      source: z.string().max(50).default(""),
+      fit: z.enum(["", "fit", "caution", "unfit"]).default(""),
+    }),
+    response: z.object({
+      categories: z.array(
+        z.object({ category: z.string(), label: z.string(), count: z.number() }),
+      ),
+      categoryTotal: z.number(),
+      fit: fitCountsSchema,
+      fitTotal: z.number(),
+      sources: z.object({
+        total: z.number(),
+        custom: z.number(),
+        system: z.number(),
+        byId: z.array(z.object({ sourceId: z.number(), count: z.number() })),
+      }),
+    }),
+    async handler(ctx, args) {
+      await ensureCatalogIndex(ctx);
+      return filterCounts(ctx, args);
+    },
+  }),
+
+  suggestItems: defineAction({
+    description: "Search-box suggestions matching skill name, full name or category label, name-prefix first then by stars.",
+    request: z.object({ q: z.string().max(200) }),
+    response: z.object({
+      suggestions: z.array(
+        z.object({
+          key: z.string(),
+          name: z.string(),
+          installed: z.boolean(),
+          catLabel: z.string(),
+        }),
+      ),
+    }),
+    async handler(ctx, args) {
+      await ensureCatalogIndex(ctx);
+      return { suggestions: await suggestItems(ctx, args.q) };
+    },
+  }),
+
+  ensureServerIndex: defineAction({
+    description: "One-time backfill of the server query index (fit, category label, search text, installed claims) for catalog rows stored before server-side pagination, then refreshes the pre-aggregated counts.",
+    request: z.object({}),
+    response: z.object({ backfilled: z.number() }),
+    async handler(ctx) {
+      // No owner guard, same rationale as seedInitial: post-submit
+      // system invocation, no input, idempotent via meta flag, and
+      // only ever fills derived index columns from stored rows.
+      const result = await ensureCatalogIndex(ctx);
+      await getAggregates(ctx);
+      ctx.invalidateQueries();
+      return result;
+    },
+  }),
+
+  seedInitial: defineAction({
+    description: "One-time seed: inserts the build-time installed-skills snapshot and the default GitHub source, then syncs that source. No-op when data already exists.",
+    request: z.object({}),
+    response: z.object({
+      installed: z.number(),
+      catalog: z.number(),
+      error: z.string().nullable(),
+    }),
+    async handler(ctx) {
+      // No owner guard: this runs as the post-submit system invocation
+      // (no viewer) and is idempotent — it only seeds when tables are
+      // empty and is a no-op afterwards, so triggering it can only
+      // install the intended initial data.
+      const db = ctx.db<typeof schema>();
+      const existingInstalled = await db.select().from(schema.installedSkills).limit(1);
+      if (!existingInstalled.length) {
+        const skills = SEED_INVENTORY.skills.map((s) => ({
+          name: s.name,
+          folder: s.folder,
+          source_type: s.source_type as "custom" | "system",
+          category: s.category ?? "",
+          intro: s.intro ?? "",
+          intro_zh: s.intro_zh ?? "",
+          source_url: s.source_url ?? "",
+          source_origin: "" as const,
+          health: s.health ?? "green",
+          health_reasons: [...(s.health_reasons ?? [])],
+          skill_md_bytes: s.skill_md_bytes ?? 0,
+          has_scripts: !!s.has_scripts,
+          has_references: !!s.has_references,
+          has_templates: !!s.has_templates,
+          mentions_key_or_payment: !!s.mentions_key_or_payment,
+          call_example: s.call_example ?? "",
+        }));
+        await replaceInstalled(ctx, skills);
+        await setMeta(ctx, "last_inventory_at", SEED_INVENTORY.generated_at);
+        await setMeta(ctx, "overlap", JSON.stringify(SEED_INVENTORY.overlap_candidates));
+        await setMeta(ctx, "extras", JSON.stringify(SEED_INVENTORY.extras));
+        await setMeta(ctx, "inventory_status", "idle");
+      }
+      let error: string | null = null;
+      const existingSources = await db.select().from(schema.sources).limit(1);
+      if (!existingSources.length) {
+        const [inserted] = await db
+          .insert(schema.sources)
+          .values({
+            name: DEFAULT_SOURCE_NAME,
+            url: DEFAULT_SOURCE_URL,
+            ownerRepo: "zhuyansen/awesome-claude-video-skills",
+            kind: "list",
+          })
+          .returning();
+        if (inserted) {
+          const synced = await syncSourceById(ctx, inserted.id);
+          error = synced.error;
+        }
+      }
+      const countRows = (await db.all(
+        sql`SELECT (SELECT COUNT(*) FROM installed_skills) AS installed,
+                   (SELECT COUNT(*) FROM catalog_entries) AS catalog`,
+      )) as { installed: number; catalog: number }[];
+      const installedCount = countRows[0]?.installed ?? 0;
+      const catalogCount = countRows[0]?.catalog ?? 0;
+      ctx.invalidateQueries();
+      return { installed: installedCount, catalog: catalogCount, error };
+    },
+  }),
+
+  ensureSources: defineAction({
+    description: "One-time addition of the awesome-muse-skills and agentic-awesome-skills sources the user asked for; syncs each newly added source and never re-adds one the user later removed.",
+    request: z.object({}),
+    response: z.object({
+      added: z.number(),
+      catalog: z.number(),
+      errors: z.array(z.string()),
+    }),
+    async handler(ctx) {
+      // No owner guard, same rationale as seedInitial: this runs as the
+      // post-submit system invocation, takes no input, and only ever
+      // adds these two fixed sources. The meta flag makes it one-time,
+      // so a source the user removes later stays removed.
+      const db = ctx.db<typeof schema>();
+      const meta = await getMeta(ctx);
+      const errors: string[] = [];
+      let added = 0;
+      if (meta["extra_sources_added"] !== "1") {
+        let allPresent = true;
+        for (const extra of EXTRA_SOURCES) {
+          const [existing] = await db
+            .select()
+            .from(schema.sources)
+            .where(eq(schema.sources.url, extra.url));
+          if (existing) {
+            // Present but never synced successfully: retry the sync
+            // instead of treating the source as done.
+            if (existing.entryCount === 0) {
+              const synced = await syncSourceById(ctx, existing.id);
+              if (!synced.ok) {
+                allPresent = false;
+                errors.push(`${extra.ownerRepo} 同步失败：${synced.error ?? ""}`);
+              }
+            }
+            continue;
+          }
+          const [inserted] = await db
+            .insert(schema.sources)
+            .values({
+              name: extra.name,
+              url: extra.url,
+              ownerRepo: extra.ownerRepo,
+              kind: "list",
+            })
+            .returning();
+          if (!inserted) {
+            allPresent = false;
+            errors.push(`${extra.ownerRepo} 添加失败。`);
+            continue;
+          }
+          const synced = await syncSourceById(ctx, inserted.id);
+          if (synced.ok) {
+            added += 1;
+          } else {
+            // Keep the source row (sync error is recorded on it and the
+            // user can retry from source management), but don't set the
+            // one-time flag until every source has synced at least once.
+            allPresent = false;
+            errors.push(`${extra.ownerRepo} 同步失败：${synced.error ?? ""}`);
+          }
+        }
+        if (allPresent) await setMeta(ctx, "extra_sources_added", "1");
+      }
+      const catalogRows = (await db.all(
+        sql`SELECT COUNT(*) AS n FROM catalog_entries`,
+      )) as { n: number }[];
+      const catalog = catalogRows[0]?.n ?? 0;
+      ctx.invalidateQueries();
+      return { added, catalog, errors };
+    },
+  }),
+
+  ensureBigSources: defineAction({
+    description: "One-time addition of the agent-skills-hub and ComposioHQ/awesome-claude-skills sources the user asked for; syncs each newly added source (the hub import is chunked with live progress) and never re-adds one the user later removed.",
+    request: z.object({}),
+    response: z.object({
+      added: z.number(),
+      catalog: z.number(),
+      errors: z.array(z.string()),
+    }),
+    async handler(ctx) {
+      // No owner guard, same rationale as ensureSources: post-submit
+      // system invocation, no input, only ever adds these two fixed
+      // sources, one-time via meta flag.
+      const db = ctx.db<typeof schema>();
+      const meta = await getMeta(ctx);
+      const errors: string[] = [];
+      let added = 0;
+      if (meta["big_sources_added"] !== "1") {
+        let allPresent = true;
+        for (const big of BIG_SOURCES) {
+          const [existing] = await db
+            .select()
+            .from(schema.sources)
+            .where(eq(schema.sources.url, big.url));
+          if (existing) {
+            if (existing.entryCount === 0) {
+              const synced = await syncSourceById(ctx, existing.id);
+              if (!synced.ok) {
+                allPresent = false;
+                errors.push(`${big.ownerRepo} 同步失败：${synced.error ?? ""}`);
+              }
+            }
+            continue;
+          }
+          const [inserted] = await db
+            .insert(schema.sources)
+            .values({
+              name: big.name,
+              url: big.url,
+              ownerRepo: big.ownerRepo,
+              kind: "list",
+            })
+            .returning();
+          if (!inserted) {
+            allPresent = false;
+            errors.push(`${big.ownerRepo} 添加失败。`);
+            continue;
+          }
+          const synced = await syncSourceById(ctx, inserted.id);
+          if (synced.ok) {
+            added += 1;
+          } else {
+            allPresent = false;
+            errors.push(`${big.ownerRepo} 同步失败：${synced.error ?? ""}`);
+          }
+        }
+        if (allPresent) await setMeta(ctx, "big_sources_added", "1");
+      }
+      const catalogRows = (await db.all(
+        sql`SELECT COUNT(*) AS n FROM catalog_entries`,
+      )) as { n: number }[];
+      const catalog = catalogRows[0]?.n ?? 0;
+      ctx.invalidateQueries();
+      return { added, catalog, errors };
+    },
+  }),
+
+  ensureMemorySources: defineAction({
+    description: "One-time fill of installed skills' source repos from the user's memory / install records (only where the source link is still empty, labeled 来源：记忆/安装记录）, then resolves their GitHub stars.",
+    request: z.object({}),
+    response: z.object({
+      filled: z.number(),
+      resolved: z.number(),
+      pending: z.number(),
+      rateLimited: z.boolean(),
+    }),
+    async handler(ctx) {
+      // No owner guard, same rationale as seedInitial/ensureSources:
+      // this runs as the post-submit system invocation, takes no
+      // input, and only ever fills empty source links from the fixed
+      // MEMORY_SOURCES map exactly once (meta flag) — it cannot
+      // overwrite a link the user filled, and a link the user later
+      // clears stays cleared.
+      const result = await applyMemorySources(ctx);
+      ctx.invalidateQueries();
+      return result;
+    },
+  }),
+
+  addSource: defineAction({
+    description: "Adds a GitHub repo as a skill source: an awesome-list README becomes a catalog, a plain repo becomes a single entry.",
+    request: z.object({
+      url: z.string().trim().min(3).max(500),
+      name: z.string().trim().max(100).default(""),
+    }),
+    response: z.object({
+      ok: z.boolean(),
+      count: z.number(),
+      kind: z.string(),
+      error: z.string().nullable(),
+    }),
+    async handler(ctx, args) {
+      guardOwner(ctx);
+      const parsed = parseGithubUrl(args.url);
+      if (!parsed) {
+        return {
+          ok: false,
+          count: 0,
+          kind: "",
+          error: "没认出这个链接。贴 GitHub 仓库链接，如 https://github.com/owner/repo",
+        };
+      }
+      const ownerRepo = `${parsed.owner}/${parsed.repo}`;
+      const url = `https://github.com/${ownerRepo}`;
+      const db = ctx.db<typeof schema>();
+      const dup = await db
+        .select()
+        .from(schema.sources)
+        .where(eq(schema.sources.url, url));
+      if (dup.length) {
+        return { ok: false, count: 0, kind: "", error: "这个源已经添加过了。" };
+      }
+      const active = await readSyncProgress(ctx);
+      if (active) {
+        return {
+          ok: false,
+          count: 0,
+          kind: "",
+          error: `${active.ownerRepo} 正在同步（${active.phase}），等它完成再添加新源。`,
+        };
+      }
+      const onProgress = syncProgressWriter(ctx, ownerRepo);
+      let fetched: Awaited<ReturnType<typeof fetchSourceCatalog>>;
+      try {
+        await onProgress("拉取目录", 0, 0);
+        fetched = await fetchSourceCatalog(parsed.owner, parsed.repo, onProgress);
+      } catch (e) {
+        await clearSyncProgress(ctx);
+        return {
+          ok: false,
+          count: 0,
+          kind: "",
+          error: e instanceof Error ? e.message : "拉取失败，稍后再试。",
+        };
+      }
+      const [inserted] = await db
+        .insert(schema.sources)
+        .values({
+          name: args.name || fetched.name,
+          url,
+          ownerRepo,
+          kind: fetched.kind,
+          entryCount: fetched.entries.length,
+          starsNum: fetched.sourceStars,
+          starsCheckedAt: new Date(),
+          lastSyncedAt: new Date(),
+        })
+        .returning();
+      if (!inserted) {
+        await clearSyncProgress(ctx);
+        throw new Error("添加源失败。");
+      }
+      try {
+        await storeCatalog(ctx, inserted.id, fetched.entries, onProgress);
+        await onProgress("整理索引", fetched.entries.length, fetched.entries.length);
+        await recomputeClaims(ctx);
+      } finally {
+        await clearSyncProgress(ctx);
+      }
+      ctx.invalidateQueries();
+      return { ok: true, count: fetched.entries.length, kind: fetched.kind, error: null };
+    },
+  }),
+
+  syncSource: defineAction({
+    description: "Re-fetches one source's catalog from GitHub; on failure keeps the old entries and records the error.",
+    request: z.object({ id: z.number().int().positive() }),
+    response: z.object({
+      ok: z.boolean(),
+      count: z.number(),
+      error: z.string().nullable(),
+    }),
+    async handler(ctx, args) {
+      guardOwner(ctx);
+      const result = await syncSourceById(ctx, args.id);
+      ctx.invalidateQueries();
+      return result;
+    },
+  }),
+
+  removeSource: defineAction({
+    description: "Removes a source and its catalog entries. Installed skills and user marks are untouched.",
+    request: z.object({ id: z.number().int().positive() }),
+    response: z.object({ ok: z.boolean() }),
+    async handler(ctx, args) {
+      guardOwner(ctx);
+      const db = ctx.db<typeof schema>();
+      await db
+        .delete(schema.catalogEntries)
+        .where(eq(schema.catalogEntries.sourceId, args.id));
+      await db.delete(schema.sources).where(eq(schema.sources.id, args.id));
+      await recomputeClaims(ctx);
+      ctx.invalidateQueries();
+      return { ok: true };
+    },
+  }),
+
+  setMark: defineAction({
+    description: "Sets the user's star / want-to-install flag / note for one skill, keyed by a stable skill key that survives refreshes.",
+    request: z.object({
+      key: z.string().min(1).max(300),
+      starred: z.boolean().optional(),
+      wantInstall: z.boolean().optional(),
+      note: z.string().max(500).optional(),
+    }),
+    response: z.object({ ok: z.boolean() }),
+    async handler(ctx, args) {
+      guardOwner(ctx);
+      const db = ctx.db<typeof schema>();
+      const [existing] = await db
+        .select()
+        .from(schema.userMarks)
+        .where(eq(schema.userMarks.markKey, args.key));
+      const next = {
+        starred:
+          args.starred !== undefined ? (args.starred ? 1 : 0) : (existing?.starred ?? 0),
+        wantInstall:
+          args.wantInstall !== undefined
+            ? args.wantInstall
+              ? 1
+              : 0
+            : (existing?.wantInstall ?? 0),
+        note: args.note !== undefined ? args.note : (existing?.note ?? ""),
+        updatedAt: new Date(),
+      };
+      if (existing) {
+        await db
+          .update(schema.userMarks)
+          .set(next)
+          .where(eq(schema.userMarks.markKey, args.key));
+      } else {
+        await db.insert(schema.userMarks).values({ markKey: args.key, ...next });
+      }
+      // Want counts live in the pre-aggregated cache: bump its
+      // version so the next shell read recomputes. No
+      // invalidateQueries — the panel patches optimistically and
+      // refetches only the current page + shell counts.
+      await bumpDataVersion(ctx);
+      return { ok: true };
+    },
+  }),
+
+  refreshInventory: defineAction({
+    description: "Starts a read-only rescan of the user's installed skill directories via their agent; results land through saveInventory.",
+    request: z.object({}),
+    response: z.object({ ok: z.boolean() }),
+    async handler(ctx) {
+      guardOwner(ctx);
+      const ok = await spawnInventory(ctx);
+      ctx.invalidateQueries();
+      return { ok };
+    },
+  }),
+
+  saveInventory: defineAction({
+    description: "Saves a fresh installed-skills inventory gathered by the user's agent, replacing the previous list while preserving user marks.",
+    request: z.object({
+      skills: z.array(installedSkillInput).max(600),
+      overlap_candidates: z
+        .array(
+          z.object({
+            topic: z.string().max(100),
+            skills: z.array(z.string().max(200)).max(100),
+          }),
+        )
+        .max(50)
+        .default([]),
+      extras: z
+        .object({
+          cron_jobs: z.array(z.string().max(300)).max(100).default([]),
+          global_rule_files: z.array(z.string().max(300)).max(50).default([]),
+        })
+        .default({ cron_jobs: [], global_rule_files: [] }),
+      generated_at: z.string().max(100).default(""),
+      token: z.string().max(100).default(""),
+    }),
+    response: z.object({ ok: z.boolean(), count: z.number() }),
+    async handler(ctx, args) {
+      // The spawned inventory task calls back without a viewer, so it
+      // proves itself with the one-time token minted in spawnInventory.
+      // A verified owner viewer may also save directly.
+      if (ctx.viewer?.isOwner !== true) {
+        const meta = await getMeta(ctx);
+        if (
+          !args.token ||
+          meta["inventory_token"] !== args.token ||
+          meta["inventory_status"] !== "running"
+        ) {
+          throw new Error("只有面板主人或盘点任务可以保存盘点结果。");
+        }
+      }
+      if (!args.skills.length) throw new Error("盘点结果为空，未覆盖原有清单。");
+      await replaceInstalled(ctx, args.skills);
+      await setMeta(
+        ctx,
+        "last_inventory_at",
+        args.generated_at || new Date().toISOString(),
+      );
+      await setMeta(ctx, "overlap", JSON.stringify(args.overlap_candidates));
+      await setMeta(ctx, "extras", JSON.stringify(args.extras));
+      await setMeta(ctx, "inventory_status", "idle");
+      await setMeta(ctx, "inventory_token", "");
+      ctx.invalidateQueries();
+      return { ok: true, count: args.skills.length };
+    },
+  }),
+
+  translateVisible: defineAction({
+    description: "Translates the English descriptions of the catalog rows currently on screen into Chinese and stores them, so the list shows Chinese intros.",
+    request: z.object({
+      catalogIds: z.array(z.number().int().positive()).max(120).default([]),
+      installedFolders: z.array(z.string().max(200)).max(120).default([]),
+    }),
+    response: z.object({
+      ok: z.boolean(),
+      translated: z.number(),
+      translations: z.array(z.object({ original: z.string(), zh: z.string() })),
+    }),
+    async handler(ctx, args) {
+      // Owner-only, but a guest viewing a shared panel triggers this
+      // automatically on scroll — decline quietly instead of erroring.
+      if (ctx.viewer?.isOwner !== true) return { ok: false, translated: 0, translations: [] };
+      const db = ctx.db<typeof schema>();
+      const texts = new Set<string>();
+      if (args.catalogIds.length) {
+        const rows = await db
+          .select()
+          .from(schema.catalogEntries)
+          .where(inArray(schema.catalogEntries.id, args.catalogIds));
+        for (const row of rows) {
+          if (!row.descriptionZh && needsZh(row.description)) texts.add(row.description);
+        }
+      }
+      if (args.installedFolders.length) {
+        const rows = await db
+          .select()
+          .from(schema.installedSkills)
+          .where(inArray(schema.installedSkills.folder, args.installedFolders));
+        for (const row of rows) {
+          const source = needsZh(row.introZh) ? row.introZh : row.introZh ? "" : row.intro;
+          if (source && needsZh(source)) texts.add(source);
+        }
+      }
+      if (!texts.size) return { ok: true, translated: 0, translations: [] };
+      const translated = await translateTexts(ctx, [...texts]);
+      await applyTranslations(ctx, translated);
+      return {
+        ok: true,
+        translated: translated.size,
+        translations: [...translated].map(([original, zh]) => ({ original, zh })),
+      };
+    },
+  }),
+
+  fetchStarsVisible: defineAction({
+    description: "Looks up GitHub star counts for the catalog rows currently on screen: a standalone repo entry gets its own stars, a subdirectory entry gets its source repo's stars fetched once per source.",
+    request: z.object({
+      catalogIds: z.array(z.number().int().positive()).max(120).default([]),
+    }),
+    response: z.object({
+      ok: z.boolean(),
+      updated: z.number(),
+      rateLimited: z.boolean(),
+      entryUpdates: z.array(
+        z.object({
+          id: z.number(),
+          starsText: z.string(),
+          starsNum: z.number(),
+          starsCheckedAt: z.string(),
+        }),
+      ),
+      sourceUpdates: z.array(
+        z.object({
+          id: z.number(),
+          starsNum: z.number(),
+          starsText: z.string(),
+          starsCheckedAt: z.string(),
+        }),
+      ),
+    }),
+    async handler(ctx, args) {
+      // No owner guard, deliberately: the lookup only fetches public
+      // star counts for repos already in the catalog (URLs come from
+      // stored rows, never from the caller), each standalone repo is
+      // checked once, refreshed after 7 days (查不到 after 30), each
+      // source repo once a day, and a
+      // rate-limit response stops the batch — so a guest viewing a
+      // shared panel can only fill in the same bounded cache the
+      // owner would, and the shared view shows stars too.
+      if (!args.catalogIds.length)
+        return { ok: true, updated: 0, rateLimited: false, entryUpdates: [], sourceUpdates: [] };
+      const db = ctx.db<typeof schema>();
+      const [entries, sourceRows] = await Promise.all([
+        db
+          .select()
+          .from(schema.catalogEntries)
+          .where(inArray(schema.catalogEntries.id, args.catalogIds)),
+        db.select().from(schema.sources),
+      ]);
+      const sourcesById = new Map(sourceRows.map((s) => [s.id, s]));
+      const staleBefore = Date.now() - 24 * 60 * 60_000;
+      const staleKnown = Date.now() - 7 * 24 * 60 * 60_000;
+      const staleMissing = Date.now() - 30 * 24 * 60 * 60_000;
+      const sourceJobs = new Map<number, { owner: string; repo: string }>();
+      const repoJobs = new Map<string, { owner: string; repo: string; ids: number[] }>();
+      for (const entry of entries) {
+        const parsed = parseEntryUrl(entry.url);
+        if (!parsed) continue;
+        const source = sourcesById.get(entry.sourceId);
+        const sameSourceRepo =
+          source &&
+          `${parsed.owner}/${parsed.repo}`.toLowerCase() ===
+            source.ownerRepo.toLowerCase();
+        if (parsed.subdir && sameSourceRepo) {
+          if (
+            source &&
+            (!source.starsCheckedAt || source.starsCheckedAt.getTime() < staleBefore)
+          ) {
+            const sp = parseGithubUrl(source.url);
+            if (sp) sourceJobs.set(source.id, sp);
+          }
+        } else if (
+          // Standalone repos, plus subdirectory entries in a
+          // different repo than the list source (their parent repo's
+          // stars land on the entry and display labeled 源仓库）.
+          // Unchecked rows with list-provided stars keep the cached
+          // list value (refreshed by source sync); fetching them on
+          // view would update the displayed number without resorting
+          // and burn the GitHub quota a page at a time. Only rows we
+          // actually checked expire: known stars after 7 days,
+          // 查不到 after 30.
+          (!entry.starsText && !entry.starsCheckedAt) ||
+          (entry.starsCheckedAt !== null &&
+            (entry.starsText
+              ? entry.starsCheckedAt.getTime() < staleKnown
+              : entry.starsCheckedAt.getTime() < staleMissing))
+        ) {
+          const key = `${parsed.owner}/${parsed.repo}`.toLowerCase();
+          const job = repoJobs.get(key) ?? { owner: parsed.owner, repo: parsed.repo, ids: [] };
+          job.ids.push(entry.id);
+          repoJobs.set(key, job);
+        }
+      }
+      let updated = 0;
+      let rateLimited = false;
+      const now = new Date();
+      const entryUpdates: {
+        id: number;
+        starsText: string;
+        starsNum: number;
+        starsCheckedAt: string;
+      }[] = [];
+      const sourceUpdates: {
+        id: number;
+        starsNum: number;
+        starsText: string;
+        starsCheckedAt: string;
+      }[] = [];
+      // Source repos first: one call covers every subdirectory row of
+      // that source on screen (the common case — a whole page).
+      for (const [sourceId, { owner, repo }] of sourceJobs) {
+        if (rateLimited) break;
+        const result = await fetchRepoStars(owner, repo);
+        if (result.status === "ok") {
+          await db
+            .update(schema.sources)
+            .set({ starsNum: result.stars, starsCheckedAt: now })
+            .where(eq(schema.sources.id, sourceId));
+          sourceUpdates.push({
+            id: sourceId,
+            starsNum: result.stars,
+            starsText: formatStars(result.stars),
+            starsCheckedAt: now.toISOString(),
+          });
+          updated += 1;
+        } else if (result.status === "ratelimited") {
+          rateLimited = true;
+        }
+      }
+      // Standalone repos, a few at a time; stop starting new lookups
+      // once GitHub rate-limits us and leave those rows unchecked so
+      // a later view retries them.
+      const jobs = [...repoJobs.values()].slice(0, 60);
+      let next = 0;
+      const workers = Array.from({ length: Math.min(5, jobs.length) }, async () => {
+        while (next < jobs.length && !rateLimited) {
+          const job = jobs[next++];
+          if (!job) break;
+          const result = await fetchRepoStars(job.owner, job.repo);
+          if (result.status === "ratelimited") {
+            rateLimited = true;
+            break;
+          }
+          if (result.status === "ok") {
+            await db
+              .update(schema.catalogEntries)
+              .set({
+                starsText: formatStars(result.stars),
+                starsNum: result.stars,
+                starsCheckedAt: now,
+              })
+              .where(inArray(schema.catalogEntries.id, job.ids));
+            for (const id of job.ids) {
+              entryUpdates.push({
+                id,
+                starsText: formatStars(result.stars),
+                starsNum: result.stars,
+                starsCheckedAt: now.toISOString(),
+              });
+            }
+            updated += job.ids.length;
+          } else if (result.status === "notfound") {
+            await db
+              .update(schema.catalogEntries)
+              .set({ starsCheckedAt: now })
+              .where(inArray(schema.catalogEntries.id, job.ids));
+            for (const id of job.ids) {
+              entryUpdates.push({
+                id,
+                starsText: "",
+                starsNum: 0,
+                starsCheckedAt: now.toISOString(),
+              });
+            }
+            updated += job.ids.length;
+          }
+        }
+      });
+      await Promise.all(workers);
+      // The panel patches these rows into its cache; no full refetch.
+      return { ok: true, updated, rateLimited, entryUpdates, sourceUpdates };
+    },
+  }),
+
+  fetchInstalledStars: defineAction({
+    description: "Resolves GitHub star counts for locally inventoried installed skills on screen: recorded source link first, then a matching catalog entry, then a strict same-name GitHub search; unresolved skills are marked checked so the detail view can explain and offer a source-link fix.",
+    request: z.object({
+      folders: z.array(z.string().min(1).max(200)).max(120).default([]),
+    }),
+    response: z.object({
+      ok: z.boolean(),
+      rateLimited: z.boolean(),
+      installedUpdates: z.array(
+        z.object({
+          folder: z.string(),
+          starsText: z.string(),
+          starsNum: z.number(),
+          starsRepo: z.string(),
+          starsKind: z.string(),
+          starsOrigin: z.string(),
+          starsCheckedAt: z.string(),
+        }),
+      ),
+      sourceUpdates: z.array(
+        z.object({
+          id: z.number(),
+          starsNum: z.number(),
+          starsText: z.string(),
+          starsCheckedAt: z.string(),
+        }),
+      ),
+      pendingFolders: z.array(z.string()),
+    }),
+    async handler(ctx, args) {
+      // Owner-only, unlike fetchStarsVisible: same-name search spends
+      // the tight unauthenticated search quota (10/min), so guests
+      // see the stored counts but cannot trigger new lookups. Decline
+      // quietly (ok: false) instead of throwing — the panel fires
+      // this on view, and a shared view should not log a 500.
+      if (ctx.viewer?.isOwner !== true) {
+        return {
+          ok: false,
+          rateLimited: false,
+          installedUpdates: [],
+          sourceUpdates: [],
+          pendingFolders: [],
+        };
+      }
+      const result = await resolveInstalledStars(ctx, args.folders);
+      return {
+        ok: true,
+        rateLimited: result.rateLimited,
+        installedUpdates: result.updates,
+        sourceUpdates: result.sourceUpdates,
+        pendingFolders: result.pendingFolders,
+      };
+    },
+  }),
+
+  setInstalledSource: defineAction({
+    description: "Sets (or clears) the GitHub source repo link for an installed custom skill, clearing its resolved stars so the next lookup uses the pasted link.",
+    request: z.object({
+      folder: z.string().min(1).max(200),
+      url: z.string().max(500),
+    }),
+    response: z.object({
+      ok: z.boolean(),
+      folder: z.string(),
+      sourceUrl: z.string(),
+      sourceOrigin: z.string(),
+    }),
+    async handler(ctx, args) {
+      guardOwner(ctx);
+      const db = ctx.db<typeof schema>();
+      const rows = await db
+        .select()
+        .from(schema.installedSkills)
+        .where(eq(schema.installedSkills.folder, args.folder));
+      const row = rows[0];
+      if (!row) throw new Error("找不到这个已安装 skill，刷新页面再试。");
+      if (row.sourceType !== "custom") {
+        throw new Error("系统自带 skill 没有 GitHub 来源仓库，不用填。");
+      }
+      const raw = args.url.trim();
+      let sourceUrl = "";
+      if (raw) {
+        const parsed = parseEntryUrl(raw) ?? parseGithubUrl(raw);
+        if (!parsed) {
+          throw new Error("没认出 GitHub 仓库链接，贴形如 https://github.com/owner/repo 的地址。");
+        }
+        sourceUrl =
+          "subdir" in parsed && parsed.subdir
+            ? raw.replace(/\/$/, "")
+            : `https://github.com/${parsed.owner}/${parsed.repo}`;
+      }
+      // A link the user pastes (or clears) here is theirs: it drops
+      // any 记忆/安装记录 label and wins over later rescans.
+      const sourceOrigin = sourceUrl ? "user" : "";
+      await db
+        .update(schema.installedSkills)
+        .set({
+          sourceUrl,
+          sourceOrigin,
+          starsNum: 0,
+          starsText: "",
+          starsRepo: "",
+          starsKind: "",
+          starsOrigin: "",
+          starsCheckedAt: null,
+        })
+        .where(eq(schema.installedSkills.folder, args.folder));
+      await recomputeClaims(ctx);
+      return { ok: true, folder: args.folder, sourceUrl, sourceOrigin };
+    },
+  }),
+
+  translateBacklog: defineAction({
+    description: "Translates the backlog of English skill descriptions into Chinese in bounded rounds, storing each translation next to its original.",
+    request: z.object({
+      rounds: z.number().int().min(1).max(40).default(5),
+    }),
+    response: z.object({
+      ok: z.boolean(),
+      translated: z.number(),
+      pending: z.number(),
+      busy: z.boolean(),
+      sample: z.array(z.object({ original: z.string(), zh: z.string() })),
+      translations: z.array(z.object({ original: z.string(), zh: z.string() })),
+    }),
+    async handler(ctx, args) {
+      // The post-submit system invocation has no viewer, so a plain
+      // owner guard would block the one bulk drain it exists for.
+      // Instead: a non-owner caller may trigger that bulk drain exactly
+      // once (meta flag, capped at 10 rounds — the same work the
+      // post-submit run would do); every later drain, including the
+      // panel's 20-second续译 timer, requires the owner and declines
+      // quietly for guests. A meta lock keeps drains from doubling up.
+      const isOwner = ctx.viewer?.isOwner === true;
+      let rounds = args.rounds;
+      if (!isOwner) {
+        const meta = await getMeta(ctx);
+        if (meta["bulk_translation_started"] === "1") {
+          const state = await translationState(ctx);
+          return {
+            ok: false,
+            translated: 0,
+            pending: state.total - state.done,
+            busy: false,
+            sample: [],
+            translations: [],
+          };
+        }
+        await setMeta(ctx, "bulk_translation_started", "1");
+        rounds = Math.min(rounds, 10);
+      }
+      const result = await drainTranslationBacklog(ctx, rounds);
+      return {
+        ok: true,
+        translated: result.translated,
+        pending: result.pending,
+        busy: result.busy,
+        sample: result.translations.slice(0, 5),
+        translations: result.translations,
+      };
+    },
+  }),
+
+  refreshAll: defineAction({
+    description: "Daily refresh: re-syncs every source catalog and starts an installed-skills rescan via the user's agent.",
+    request: z.object({}),
+    response: z.object({ ok: z.boolean(), synced: z.number() }),
+    async handler(ctx) {
+      guardOwner(ctx);
+      const sourceRows = await ctx.db<typeof schema>().select().from(schema.sources);
+      let synced = 0;
+      for (const s of sourceRows) {
+        // A huge source (agent-skills-hub's 61k-entry index) is a
+        // ~54MB download + full reimport; daily is wasteful when
+        // star counts move slowly at that scale. Weekly in the
+        // background, anytime on manual 同步.
+        if (
+          s.entryCount > 20_000 &&
+          s.lastSyncedAt &&
+          Date.now() - s.lastSyncedAt.getTime() < 7 * 24 * 60 * 60_000
+        ) {
+          continue;
+        }
+        const r = await syncSourceById(ctx, s.id);
+        if (r.ok) synced += 1;
+      }
+      // Expired cached star counts refresh in the background too:
+      // standalone catalog repos checked over 7 days ago, oldest
+      // first, bounded per run (the rest refresh on view).
+      const staleStars = await dbStaleCatalogStars(ctx);
+      for (const entry of staleStars) {
+        const parsed = parseEntryUrl(entry.url);
+        if (!parsed || parsed.subdir) continue;
+        const result = await fetchRepoStars(parsed.owner, parsed.repo);
+        if (result.status === "ratelimited") break;
+        if (result.status === "ok") {
+          await ctx
+            .db<typeof schema>()
+            .update(schema.catalogEntries)
+            .set({
+              starsText: formatStars(result.stars),
+              starsNum: result.stars,
+              starsCheckedAt: new Date(),
+            })
+            .where(eq(schema.catalogEntries.id, entry.id));
+        } else if (result.status === "notfound") {
+          await ctx
+            .db<typeof schema>()
+            .update(schema.catalogEntries)
+            .set({ starsText: "", starsNum: 0, starsCheckedAt: new Date() })
+            .where(eq(schema.catalogEntries.id, entry.id));
+        }
+      }
+      const ok = await spawnInventory(ctx);
+      // Newly synced entries may carry fresh English descriptions;
+      // translate a couple of rounds now, the rest drains on view.
+      await drainTranslationBacklog(ctx, 2);
+      // If the one-time memory-source fill never landed (e.g. the
+      // post-submit run was skipped), the daily refresh does it;
+      // after that the meta flag keeps it from re-filling links the
+      // user cleared.
+      await applyMemorySources(ctx);
+      // Keep installed skills' star counts fresh too (bounded by the
+      // same per-call caps; the rest resolve on view).
+      const customRows = await ctx
+        .db<typeof schema>()
+        .select({ folder: schema.installedSkills.folder })
+        .from(schema.installedSkills)
+        .where(eq(schema.installedSkills.sourceType, "custom"));
+      await resolveInstalledStars(
+        ctx,
+        customRows.slice(0, 120).map((r) => r.folder),
+      );
+      ctx.invalidateQueries();
+      return { ok, synced };
+    },
+  }),
+} satisfies ActionsModule;

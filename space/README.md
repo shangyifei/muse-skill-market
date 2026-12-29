@@ -1,0 +1,7 @@
+# space/ —— 线上原版源码
+
+这是线上技能集市面板的原版源码，不是仿版。安装 = 把本目录逐字节复制成 Muse 空间（Space）后构建，禁止按规格重新生成、禁止改样式文案动作。
+
+只许三处不同（白名单）：`server/src/seed.ts` 换成安装者本人的已装盘点（仓库里是空种子）、`server/src/actions.ts` 的 `MEMORY_SOURCES` 只从安装者本人记录回填（仓库里为空）、`space.json` 的 slug 与 `package.json` 的 name 可按新空间调整。图标固定用 `icon.webp`（橙色购物袋装星星与技能卡片）。
+
+校验：`sha256sum -c CHECKSUMS.sha256`（白名单文件除外，逐项声明）。服务端动作共 21 个，少一个即不合格。验收清单见仓库根目录 SKILL.md 末尾。

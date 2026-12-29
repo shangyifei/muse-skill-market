@@ -1,0 +1,1189 @@
+import type { Ctx } from "@hatch/space-sdk";
+import { asc, eq, inArray, sql, type SQL } from "drizzle-orm";
+import type { BatchItem } from "drizzle-orm/batch";
+import * as schema from "./schema";
+
+// Server-side catalog query layer (pagination refactor).
+//
+// The panel used to download the whole catalog (~8.4k rows, multi-MB)
+// and merge/filter/sort/search in the browser; a 267k-entry source
+// would freeze it. Now everything the list needs is precomputed in
+// catalog_entries at store time (installed claim, Muse 适配 fit,
+// Chinese category label, lowercased search blob, translation flag),
+// category/fit/tab counts are pre-aggregated and cached in
+// panel_meta, and the client only ever receives the current page.
+
+export async function setMeta(ctx: Ctx, key: string, value: string) {
+  const db = ctx.db<typeof schema>();
+  const existing = await db
+    .select()
+    .from(schema.panelMeta)
+    .where(eq(schema.panelMeta.metaKey, key));
+  if (existing.length) {
+    await db
+      .update(schema.panelMeta)
+      .set({ value })
+      .where(eq(schema.panelMeta.metaKey, key));
+  } else {
+    await db.insert(schema.panelMeta).values({ metaKey: key, value });
+  }
+}
+
+export async function getMeta(ctx: Ctx): Promise<Record<string, string>> {
+  const rows = await ctx.db<typeof schema>().select().from(schema.panelMeta);
+  const out: Record<string, string> = {};
+  for (const r of rows) out[r.metaKey] = r.value;
+  return out;
+}
+
+// Bumped whenever data the pre-aggregated counts depend on changes
+// (catalog sync, inventory, marks, claims). getAggregates recomputes
+// only when its cached version lags this one.
+export async function bumpDataVersion(ctx: Ctx) {
+  const meta = await getMeta(ctx);
+  const next = Number(meta["data_version"] ?? 0) + 1;
+  await setMeta(ctx, "data_version", String(next));
+}
+
+export function formatStars(n: number): string {
+  if (n >= 1000) return `${(n / 1000).toFixed(1).replace(/\.0$/, "")}k`;
+  return String(n);
+}
+
+// Mostly-Latin text needs a Chinese version. One char pass instead of
+// two regex match arrays; this runs over every catalog description.
+export function needsZh(text: string): boolean {
+  if (!text) return false;
+  let cjk = 0;
+  let latin = 0;
+  for (let i = 0; i < text.length; i++) {
+    const code = text.charCodeAt(i);
+    if (code >= 0x3400 && code <= 0x9fff) cjk++;
+    else if ((code >= 65 && code <= 90) || (code >= 97 && code <= 122)) latin++;
+  }
+  return latin >= 15 && cjk * 4 < latin;
+}
+
+// Catalog sources publish English category slugs; display them in
+// Chinese while keeping the slug as the filter value. Enumerated from
+// awesome-muse-skills catalog.csv + agentic-awesome-skills
+// skills_index.json (2026-12-29), plus agent-skills-hub's public
+// search index categories and ComposioHQ/awesome-claude-skills'
+// README section headings (2026-12-29); already-Chinese categories
+// and unknown future slugs pass through unchanged.
+const CATEGORY_ZH: Record<string, string> = {
+  "3d-modeling": "三维建模",
+  accessibility: "无障碍",
+  accounting: "会计",
+  "agent-evaluation": "智能体评测",
+  "agent-orchestration": "智能体编排",
+  "agent-tooling": "智能体工具",
+  "ai-agents": "AI智能体",
+  "ai-maestro": "AI指挥",
+  "ai-ml": "AI与机器学习",
+  "ai-research": "AI研究",
+  analytics: "数据分析",
+  animation: "动画",
+  "api-integration": "API集成",
+  "application-security": "应用安全",
+  architecture: "架构设计",
+  audio: "音频",
+  automation: "自动化",
+  backend: "后端",
+  "bdd-testing": "行为驱动测试",
+  blockchain: "区块链",
+  "browser-automation": "浏览器自动化",
+  business: "商业",
+  "business-marketing": "商业营销",
+  career: "职业发展",
+  "career-jobs": "求职就业",
+  cloud: "云服务",
+  "cloud-testing": "云测试",
+  "code-quality": "代码质量",
+  communication: "沟通",
+  containers: "容器",
+  "conversion-optimization": "转化优化",
+  "creative-design": "创意设计",
+  curviate: "Curviate工具",
+  "customer-support": "客户支持",
+  data: "数据",
+  "data-engineering": "数据工程",
+  "data-science": "数据科学",
+  database: "数据库",
+  debugging: "调试",
+  design: "设计",
+  desktop: "桌面应用",
+  "dev-tools": "开发工具",
+  "developer-tools": "开发者工具",
+  development: "软件开发",
+  devops: "运维部署",
+  "document-processing": "文档处理",
+  documentation: "文档编写",
+  doordash: "DoorDash外卖",
+  "e2e-testing": "端到端测试",
+  ecommerce: "电商",
+  education: "教育",
+  "embedded-systems": "嵌入式系统",
+  "engineering / code quality": "工程与代码质量",
+  "enterprise-communication": "企业沟通",
+  "everyday-assistant": "日常助手",
+  finance: "金融财务",
+  framework: "框架",
+  frontend: "前端",
+  "game-development": "游戏开发",
+  genealogy: "家谱",
+  general: "通用",
+  geospatial: "地理空间",
+  git: "Git版本管理",
+  "granular-workflow-bundle": "细粒度工作流合集",
+  "graphic-design": "平面设计",
+  health: "健康",
+  "human-resources": "人力资源",
+  "identity-access": "身份与权限",
+  images: "图像",
+  "knowledge-management": "知识管理",
+  legal: "法律",
+  lifestyle: "生活方式",
+  "llm-development": "大模型开发",
+  "market-research": "市场调研",
+  marketing: "营销",
+  mcp: "MCP协议",
+  muse: "Muse技能",
+  media: "媒体",
+  memory: "记忆",
+  mobile: "移动端",
+  "mobile-testing": "移动端测试",
+  "open-banking-io": "开放银行",
+  operations: "运营",
+  pocketbase: "PocketBase后端",
+  "presentation-processing": "演示文稿处理",
+  "privacy-compliance": "隐私合规",
+  product: "产品",
+  productivity: "效率工具",
+  "programming-languages": "编程语言",
+  "project-management": "项目管理",
+  railway: "Railway部署",
+  reliability: "可靠性",
+  research: "研究",
+  sales: "销售",
+  science: "科学",
+  scientific: "科研",
+  security: "安全",
+  "security-operations": "安全运营",
+  sentry: "Sentry监控",
+  seo: "SEO优化",
+  "skill-authoring": "技能编写",
+  "social-media": "社交媒体",
+  "spreadsheet-processing": "表格处理",
+  sports: "体育",
+  "supply-chain": "供应链",
+  tech: "科技",
+  "test-automation": "自动化测试",
+  testing: "测试",
+  "unit-testing": "单元测试",
+  utilities: "实用工具",
+  "version-control": "版本控制",
+  video: "视频",
+  "visual-testing": "视觉测试",
+  "web-data": "网页数据",
+  "web-dev": "网站开发",
+  "web-development": "网页开发",
+  "web-scraping": "网页抓取",
+  "workflow-automation": "工作流自动化",
+  "workflow-bundle": "工作流合集",
+  writing: "写作",
+  // agent-skills-hub public search index categories.
+  "mcp-server": "MCP服务器",
+  "claude-skill": "Claude技能",
+  "codex-skill": "Codex技能",
+  "agent-tool": "智能体工具",
+  "ai-skill": "AI技能",
+  "llm-plugin": "大模型插件",
+  "youmind-plugin": "YouMind插件",
+  uncategorized: "未分类",
+  // ComposioHQ/awesome-claude-skills README section headings.
+  "document processing": "文档处理",
+  "development & code tools": "开发与代码工具",
+  "data & analysis": "数据与分析",
+  "business & marketing": "商业与营销",
+  "communication & writing": "沟通与写作",
+  "creative & media": "创意与媒体",
+  "productivity & organization": "效率与整理",
+  "collaboration & project management": "协作与项目管理",
+  "security & systems": "安全与系统",
+  "assistive technology": "辅助技术",
+  "app automation via composio": "Composio应用自动化",
+};
+
+export function categoryLabel(category: string): string {
+  return CATEGORY_ZH[category.trim().toLowerCase()] ?? category;
+}
+
+export type FitLevel = "fit" | "caution" | "unfit";
+export const FIT_LABEL: Record<FitLevel, string> = {
+  fit: "适合",
+  caution: "谨慎",
+  unfit: "不适合",
+};
+
+// Muse 适配初筛 for an uninstalled catalog entry. The panel has no
+// per-skill dependency manifest, so this is a transparent rule screen
+// over the signals it does have: whether the entry is a skill inside
+// a collection (subdirectory entries carry a SKILL.md by
+// construction; standalone repos may be whole systems with no skill
+// form), the source safety rating, category, and dependency words in
+// the name/description (cloud-runnable toolchain vs GPU / paid API /
+// desktop app / real device). It is a first screen for browsing, not
+// a per-skill audit: the detail view says so, and install still
+// audits first. An installed claim overrides the result to 适合.
+const FIT_TEXT_CATEGORIES = new Set([
+  "writing", "document-processing", "spreadsheet-processing",
+  "presentation-processing", "research", "marketing", "seo",
+  "social-media", "video", "animation", "design", "graphic-design",
+  "creative-design", "productivity", "education", "data",
+  "data-science", "analytics", "business", "business-marketing",
+  "ecommerce", "communication", "knowledge-management", "media",
+  "audio", "images", "everyday-assistant", "lifestyle", "career",
+  "career-jobs", "legal", "finance", "accounting", "sales",
+  "customer-support", "project-management", "product",
+  "market-research", "content", "脚本与学习", "讲解科普", "故事与动画",
+  "短视频与口播", "产品宣传与演示", "剪辑与后期", "动效与 logo",
+  "音乐视频", "数字人",
+  // agent-skills-hub skill categories + Composio section headings.
+  "claude-skill", "codex-skill", "ai-skill",
+  "document processing", "data & analysis", "business & marketing",
+  "communication & writing", "creative & media",
+  "productivity & organization", "collaboration & project management",
+  "assistive technology",
+]);
+
+export function museFitCatalog(
+  isSubdir: boolean,
+  safetyRaw: string,
+  category: string,
+  rawText: string,
+): { level: FitLevel; reasons: string[] } {
+  // Strip negations so "无需付费 / no API key" never trips the
+  // paid-dependency patterns below.
+  const text = rawText
+    .toLowerCase()
+    .replace(
+      /无需付费|不用付费|不需要付费|免费使用|no api key|without an? api key|无需 ?api|不需要 ?api|no gpu|无需 ?gpu|不需要 ?gpu|no subscription/g,
+      " ",
+    );
+  const safety = safetyRaw.trim().toUpperCase();
+  if (
+    safety.includes("CRITICAL") ||
+    safety.includes("OFFENSIVE") ||
+    safety.includes("UNSAFE") ||
+    safety.includes("REJECT")
+  ) {
+    return { level: "unfit", reasons: ["安全评级为高风险"] };
+  }
+
+  let score = 0;
+  const reasons: string[] = [];
+  if (isSubdir) {
+    score += 2;
+    reasons.push("清单收录的 skill，带 SKILL.md 说明书");
+  } else {
+    reasons.push("独立仓库，未确认带 SKILL.md，可能是整套系统");
+  }
+  if (safety === "SAFE") {
+    score += 1;
+    reasons.push("安全评级：安全");
+  }
+  if (FIT_TEXT_CATEGORIES.has(category.trim().toLowerCase())) {
+    score += 1;
+    reasons.push("文本/代码类，云端能跑");
+  }
+  if (
+    /ffmpeg|hyperframes|remotion|html|css|svg|markdown|提示词|prompt|文案|代码动画|逐字稿|字幕/.test(
+      text,
+    )
+  ) {
+    score += 1;
+    reasons.push("依赖是云端可跑的工具链（ffmpeg / 代码动画 / 文本）");
+  }
+
+  // Hard blockers: needs hardware, a desktop GUI, a real device, a
+  // wallet secret, or a paid service to do its core job.
+  const blockers: [RegExp, string][] = [
+    [/\bgpu\b|cuda|nvidia|显存|comfyui|ollama|本地(大)?模型|local (llm|model)|stable diffusion/, "依赖 GPU / 本地模型，云端跑不了"],
+    [/桌面(应用|app|程序)|desktop app|electron|图形界面应用|gui 应用/, "桌面应用形态，云端跑不了"],
+    [/\bunity\b|unreal engine|虚幻引擎/, "游戏引擎桌面环境，云端跑不了"],
+    [/windows only|仅支持 ?windows|macos only|仅支持 ?mac|真机|硬件设备|树莓派|raspberry|arduino|嵌入式/, "依赖特定系统 / 真机 / 硬件"],
+    [/私钥|private key|助记词|seed phrase/, "涉及钱包私钥，风险高"],
+    [/付费订阅|subscription required|requires a paid|paid api|付费 ?api|需要充值|credits required|按量付费/, "核心功能要付费接口"],
+  ];
+  let blockerHit = false;
+  for (const [re, why] of blockers) {
+    if (re.test(text)) {
+      blockerHit = true;
+      score -= 3;
+      reasons.unshift(why);
+    }
+  }
+  // Soft blockers: usable only with extra setup or confirmation.
+  const soft: [RegExp, string][] = [
+    [/api key|apikey|api 密钥|access token|访问令牌/, "需要自备 API Key"],
+    [/浏览器自动化|browser automation|playwright|puppeteer|selenium/, "浏览器自动化，登录态要另行处理"],
+    [/非商用|non-?commercial|cc by-nc|仅供个人|personal use only/, "许可限制商用"],
+    [/docker|kubernetes|部署到服务器|自建服务器/, "要部署/容器环境"],
+  ];
+  let softHit = false;
+  for (const [re, why] of soft) {
+    if (re.test(text)) {
+      softHit = true;
+      score -= 2;
+      reasons.unshift(why);
+    }
+  }
+  const cat = category.trim().toLowerCase();
+  if (cat === "desktop" || cat === "embedded-systems") {
+    blockerHit = true;
+    score -= 3;
+    reasons.unshift("分类是桌面/嵌入式，云端跑不了");
+  } else if (
+    cat === "mobile" || cat === "mobile-testing" || cat === "blockchain" ||
+    cat === "containers" || cat === "devops" || cat === "game-development" ||
+    cat === "3d-modeling" || cat === "cloud" || cat === "cloud-testing" ||
+    cat === "mcp-server"
+  ) {
+    score -= 1;
+    reasons.unshift("分类偏设备/部署环境，云端适配要确认");
+  }
+
+  let level: FitLevel = score >= 1 ? "fit" : score <= -2 ? "unfit" : "caution";
+  // A hard blocker screens 不适合 no matter how many positives the
+  // entry also has. Caps: a caution safety rating, a soft blocker,
+  // or an unconfirmed skill form never screens as plain 适合.
+  if (blockerHit) level = "unfit";
+  if (level === "fit" && safety === "CAUTION") {
+    level = "caution";
+    reasons.unshift("安全评级：谨慎");
+  }
+  if (level === "fit" && softHit) level = "caution";
+  if (level === "fit" && !isSubdir) level = "caution";
+  if (!reasons.length) reasons.push("简介里没有明显的依赖信号，装前审计确认");
+  return { level, reasons: reasons.slice(0, 3) };
+}
+
+export type CatalogEntryLike = {
+  fullName: string;
+  repoName: string;
+  url: string;
+  description: string;
+  category: string;
+  safety: string;
+  // Extra search keywords the source itself publishes (agent-skills-hub
+  // ships Chinese search words + tags per entry), folded into the
+  // search blob so Chinese queries match before any translation.
+  searchExtra?: string;
+  // Bulk sources whose descriptions translate on view only: excluded
+  // from the backlog queue / progress count (61k machine translations
+  // of rows nobody opened would drain forever), while translateVisible
+  // still translates whatever is actually on screen.
+  skipBacklogTranslate?: boolean;
+};
+
+// Precomputed query-index fields for one catalog row. Search blob
+// mirrors the old client haystack: name, fullName, category + Chinese
+// label, description + translation, fit label （搜「muse适配适合」).
+export function catalogIndexFields(entry: CatalogEntryLike, descriptionZh: string) {
+  const catLabel = entry.category ? categoryLabel(entry.category) : "";
+  const fitText = [
+    entry.repoName,
+    entry.fullName,
+    entry.category,
+    catLabel,
+    entry.description,
+    descriptionZh,
+  ].join(" ");
+  const fit = museFitCatalog(
+    entry.url.includes("/tree/"),
+    entry.safety,
+    entry.category,
+    fitText,
+  );
+  return {
+    fitLevel: fit.level,
+    fitReasons: JSON.stringify(fit.reasons),
+    catLabel,
+    searchText:
+      `${fitText} ${entry.searchExtra ?? ""} muse适配${FIT_LABEL[fit.level]}`.toLowerCase(),
+    descNeedsZh: entry.skipBacklogTranslate
+      ? 0
+      : needsZh(entry.description)
+        ? 1
+        : 0,
+  };
+}
+
+// Installed-claim assignment, replicating the old client merge: a
+// catalog entry claims an installed skill when its URL equals the
+// skill's recorded source URL or its repo name equals the folder /
+// name; entries are considered in stars order and each installed
+// skill is claimed at most once (duplicate listings of an installed
+// skill stay 未安装）. Only candidate rows (name/URL matches against
+// the ~150 installed skills) are touched, so this stays cheap no
+// matter how large the catalog grows.
+export async function recomputeClaims(ctx: Ctx) {
+  const db = ctx.db<typeof schema>();
+  const installed = await db
+    .select()
+    .from(schema.installedSkills)
+    .orderBy(asc(schema.installedSkills.sourceType), asc(schema.installedSkills.folder));
+  const assignments = new Map<number, number>();
+  if (installed.length) {
+    const byFolder = new Map<string, (typeof installed)[number]>();
+    const byUrl = new Map<string, (typeof installed)[number]>();
+    for (const s of installed) {
+      byFolder.set(s.folder.toLowerCase(), s);
+      byFolder.set(s.name.toLowerCase(), s);
+      if (s.sourceUrl) byUrl.set(s.sourceUrl.toLowerCase().replace(/\/$/, ""), s);
+    }
+    const nameKeys = [...byFolder.keys()];
+    const urlKeys = [...byUrl.keys()];
+    const candidates = await db
+      .select({
+        id: schema.catalogEntries.id,
+        repoName: schema.catalogEntries.repoName,
+        url: schema.catalogEntries.url,
+      })
+      .from(schema.catalogEntries)
+      .where(
+        sql`lower(${schema.catalogEntries.repoName}) IN (${sql.join(
+          nameKeys.map((k) => sql`${k}`),
+          sql`, `,
+        )})${urlKeys.length ? sql` OR lower(rtrim(${schema.catalogEntries.url}, '/')) IN (${sql.join(urlKeys.map((k) => sql`${k}`), sql`, `)})` : sql``}`,
+      )
+      .orderBy(sql`${schema.catalogEntries.starsNum} DESC`, asc(schema.catalogEntries.id));
+    const claimed = new Set<number>();
+    for (const c of candidates) {
+      const inst =
+        byUrl.get(c.url.toLowerCase().replace(/\/$/, "")) ??
+        byFolder.get(c.repoName.toLowerCase());
+      if (!inst || claimed.has(inst.id)) continue;
+      claimed.add(inst.id);
+      assignments.set(c.id, inst.id);
+    }
+  }
+  const current = await db
+    .select({
+      id: schema.catalogEntries.id,
+      installedId: schema.catalogEntries.installedId,
+    })
+    .from(schema.catalogEntries)
+    .where(sql`${schema.catalogEntries.installedId} IS NOT NULL`);
+  const currentById = new Map(current.map((r) => [r.id, r.installedId]));
+  const statements: BatchItem<"sqlite">[] = [];
+  for (const row of current) {
+    const want = assignments.get(row.id) ?? null;
+    if (want !== row.installedId) {
+      statements.push(
+        db
+          .update(schema.catalogEntries)
+          .set({ installedId: want })
+          .where(eq(schema.catalogEntries.id, row.id)),
+      );
+    }
+  }
+  for (const [catalogId, installedId] of assignments) {
+    if (!currentById.has(catalogId)) {
+      statements.push(
+        db
+          .update(schema.catalogEntries)
+          .set({ installedId })
+          .where(eq(schema.catalogEntries.id, catalogId)),
+      );
+    }
+  }
+  for (let i = 0; i < statements.length; i += 200) {
+    const chunk = statements.slice(i, i + 200);
+    const [first, ...rest] = chunk;
+    if (first) await db.batch([first, ...rest]);
+  }
+  await bumpDataVersion(ctx);
+}
+
+// One-time backfill of the index columns for rows stored before the
+// pagination refactor (fit_level '' marks them), then claims. New
+// rows are indexed at store time, so after the flag is set this is a
+// no-op; called lazily from the panel queries and once post-submit.
+export async function ensureCatalogIndex(
+  ctx: Ctx,
+  knownMeta?: Record<string, string>,
+): Promise<{ backfilled: number }> {
+  const meta = knownMeta ?? (await getMeta(ctx));
+  if (meta["catalog_index_v1"] === "1") return { backfilled: 0 };
+  const db = ctx.db<typeof schema>();
+  let backfilled = 0;
+  for (;;) {
+    const rows = await db
+      .select()
+      .from(schema.catalogEntries)
+      .where(eq(schema.catalogEntries.fitLevel, ""))
+      .limit(500);
+    if (!rows.length) break;
+    const statements: BatchItem<"sqlite">[] = rows.map((r) =>
+      db
+        .update(schema.catalogEntries)
+        .set(catalogIndexFields(r, r.descriptionZh))
+        .where(eq(schema.catalogEntries.id, r.id)),
+    );
+    for (let i = 0; i < statements.length; i += 200) {
+      const chunk = statements.slice(i, i + 200);
+      const [first, ...rest] = chunk;
+      if (first) await db.batch([first, ...rest]);
+    }
+    backfilled += rows.length;
+    if (rows.length < 500) break;
+  }
+  await recomputeClaims(ctx);
+  await setMeta(ctx, "catalog_index_v1", "1");
+  return { backfilled };
+}
+
+// ---------- Unified item view (catalog ∪ unclaimed installed) ----------
+
+// 星数优先 ranks by the star number the card displays, so the
+// visible order matches the visible numbers: an installed skill
+// ranks by its displayed stars whether they are its own repo's, its
+// resolved source collection's （源仓库）, or the catalog source
+// repo's shown as a fallback before its own lookup lands — a ★ 0
+// card must never sit above a 源仓库 ★ 55.9k one. The one exception
+// is an uninstalled subdirectory catalog entry: thousands of entries
+// share one collection repo, so counting its stars would flood the
+// top of 未安装/全部； those rank below every card with a star count
+// of its own (even ★ 0), ordered among themselves by the 源仓库
+// stars the card displays. That ordering must cover BOTH kinds of
+// subdirectory entry uniformly: one inside the list source's own
+// repo (displays the source repo's stars) and one a list links into
+// another repo (Composio's README links sanjay3290/ai-skills/tree/…
+// /imagen; that parent repo's stars are fetched onto the entry
+// itself and also display labeled 源仓库）. Counting the second
+// kind's entry stars as rank while the first kind ranked -1 put
+// 源仓库 ★ 473 (imagen) above 源仓库 ★ 82.4k (canvas-design) in the
+// same filtered list — the visible numbers ran backwards. Unknown/
+// unchecked stars rank last (-1); a catalog starsNum of 0 only
+// counts once starsText shows it was actually looked up.
+// Encoded as the rank_stars / source_stars expressions below.
+const SOURCE_STARS_EXPR = sql`CASE WHEN instr(c.url, '/tree/') > 0
+  AND substr(lower(c.url), 1, 19 + length(s.owner_repo)) = 'https://github.com/' || lower(s.owner_repo)
+  AND substr(lower(c.url), 20 + length(s.owner_repo), 6) = '/tree/'
+  THEN coalesce(s.stars_num, 0) ELSE 0 END`;
+// The 源仓库 star number a subdirectory card displays, whichever
+// repo it belongs to: the list source's own repo, or the cross-repo
+// parent whose stars were fetched onto the entry.
+const DISPLAYED_SOURCE_STARS_EXPR = sql`max(${SOURCE_STARS_EXPR},
+  CASE WHEN instr(c.url, '/tree/') > 0 AND c.stars_text <> ''
+    THEN c.stars_num ELSE 0 END)`;
+
+// includeBlob=false skips building the per-row search/suggest text
+// (string concat over the whole catalog) for queries that never read
+// it — the pre-aggregated counts and un-searched page queries — so a
+// 70k-row catalog does not pay that cost on every open.
+function itemsUnion(includeBlob = true): SQL {
+  const catalogBlob = includeBlob
+    ? sql`c.search_text
+        || ' ' || coalesce(lower(i.intro), '')
+        || ' ' || coalesce(lower(i.intro_zh), '')
+        || ' ' || coalesce(lower(i.source_url), '')
+        || ' ' || coalesce(lower(m1.note), lower(m2.note), '')
+        || CASE WHEN i.source_origin = 'memory' THEN ' 来源 记忆 安装记录' ELSE '' END
+        || CASE WHEN i.id IS NOT NULL THEN ' muse适配适合' ELSE '' END`
+    : sql`''`;
+  const catalogSuggest = includeBlob
+    ? sql`lower(c.repo_name || ' ' || c.full_name || ' ' || c.cat_label)`
+    : sql`''`;
+  const installedBlob = includeBlob
+    ? sql`lower(i.folder || ' ' || i.name || ' ' || i.category || ' ' || i.intro
+        || ' ' || i.intro_zh || ' ' || i.source_url)
+        || ' ' || coalesce(lower(m.note), '')
+        || CASE WHEN i.source_origin = 'memory' THEN ' 来源 记忆 安装记录' ELSE '' END
+        || ' muse适配适合'`
+    : sql`''`;
+  const installedSuggest = includeBlob
+    ? sql`lower(i.folder || ' ' || i.name || ' ' || i.category)`
+    : sql`''`;
+  return sql`
+    SELECT
+      'catalog' AS kind,
+      c.id AS catalog_id,
+      i.id AS installed_id,
+      lower(c.full_name) AS item_key,
+      c.repo_name AS name,
+      CASE WHEN c.category <> '' THEN c.category ELSE coalesce(i.category, '') END AS category,
+      c.cat_label AS cat_label,
+      CASE WHEN i.id IS NOT NULL THEN 'fit' ELSE c.fit_level END AS fit,
+      CASE WHEN i.id IS NOT NULL THEN 1 ELSE 0 END AS is_installed,
+      1 AS is_catalog,
+      CASE WHEN i.id IS NULL AND (coalesce(m1.want_install, m2.want_install, 0) = 1
+        OR coalesce(m1.starred, m2.starred, 0) = 1) THEN 1 ELSE 0 END AS is_want,
+      c.source_id AS source_id,
+      i.source_type AS source_type,
+      CASE
+        WHEN coalesce(i.stars_text, '') <> '' THEN i.stars_num
+        WHEN c.stars_text <> ''
+          AND (i.id IS NOT NULL OR instr(c.url, '/tree/') = 0)
+          THEN c.stars_num
+        WHEN i.id IS NOT NULL AND (${DISPLAYED_SOURCE_STARS_EXPR}) > 0
+          THEN (${DISPLAYED_SOURCE_STARS_EXPR})
+        ELSE -1
+      END AS rank_stars,
+      (${DISPLAYED_SOURCE_STARS_EXPR}) AS source_stars,
+      ${catalogBlob} AS search_blob,
+      ${catalogSuggest} AS suggest_blob
+    FROM catalog_entries c
+    LEFT JOIN installed_skills i ON i.id = c.installed_id
+    LEFT JOIN sources s ON s.id = c.source_id
+    LEFT JOIN user_marks m1 ON m1.mark_key = lower(c.full_name)
+    LEFT JOIN user_marks m2 ON i.id IS NOT NULL AND m2.mark_key = lower(i.folder)
+    UNION ALL
+    SELECT
+      'installed' AS kind,
+      NULL AS catalog_id,
+      i.id AS installed_id,
+      lower(i.folder) AS item_key,
+      i.folder AS name,
+      i.category AS category,
+      '' AS cat_label,
+      'fit' AS fit,
+      1 AS is_installed,
+      0 AS is_catalog,
+      0 AS is_want,
+      NULL AS source_id,
+      i.source_type AS source_type,
+      CASE WHEN i.stars_text <> '' THEN i.stars_num ELSE -1 END AS rank_stars,
+      0 AS source_stars,
+      ${installedBlob} AS search_blob,
+      ${installedSuggest} AS suggest_blob
+    FROM installed_skills i
+    LEFT JOIN user_marks m ON m.mark_key = lower(i.folder)
+    WHERE NOT EXISTS (
+      SELECT 1 FROM catalog_entries c2 WHERE c2.installed_id = i.id
+    )`;
+}
+
+export type TabId = "all" | "installed" | "uninstalled" | "want";
+
+export type PanelAggregates = {
+  stats: {
+    installed: number;
+    custom: number;
+    system: number;
+    catalog: number;
+    uninstalled: number;
+    want: number;
+    fitUninstalled: Record<FitLevel, number>;
+  };
+  tabs: Record<
+    TabId,
+    {
+      count: number;
+      categories: { category: string; label: string; count: number }[];
+      fit: Record<FitLevel, number>;
+    }
+  >;
+};
+
+const zhCollator = new Intl.Collator("zh-CN");
+
+// Category / fit / tab counts, pre-aggregated in one grouped scan
+// and cached in panel_meta until data_version moves. The client
+// receives these few hundred numbers, never the catalog, so opening
+// the category sheet costs nothing at any catalog size.
+export async function getAggregates(
+  ctx: Ctx,
+  opts?: { serveStale?: boolean; meta?: Record<string, string> },
+): Promise<PanelAggregates> {
+  const meta = opts?.meta ?? (await getMeta(ctx));
+  const version = meta["data_version"] ?? "0";
+  // serveStale (a source sync is importing): hand back the cached
+  // counts even if data_version moved, instead of running the grouped
+  // scan and writing the cache while chunk inserts are landing — that
+  // contention is what made opening the panel hang and then fail
+  // during the 61k hub import. getPanel overlays live totals on top,
+  // and the breakdowns catch up on the first open after the sync.
+  if (
+    meta["panel_aggregates"] &&
+    (opts?.serveStale || meta["panel_agg_version"] === version)
+  ) {
+    try {
+      return JSON.parse(meta["panel_aggregates"]) as PanelAggregates;
+    } catch {
+      // fall through and recompute
+    }
+  }
+  const db = ctx.db<typeof schema>();
+  type GroupRow = {
+    category: string;
+    fit: string;
+    is_installed: number;
+    is_catalog: number;
+    is_want: number;
+    n: number;
+  };
+  const groups = (await db.all(
+    sql`SELECT category, fit, is_installed, is_catalog, is_want, COUNT(*) AS n
+        FROM (${itemsUnion(false)}) GROUP BY category, fit, is_installed, is_catalog, is_want`,
+  )) as GroupRow[];
+  const installedRows = await db
+    .select({ sourceType: schema.installedSkills.sourceType })
+    .from(schema.installedSkills);
+  const catalogCountRows = (await db.all(
+    sql`SELECT COUNT(*) AS n FROM catalog_entries`,
+  )) as { n: number }[];
+
+  const emptyFit = (): Record<FitLevel, number> => ({ fit: 0, caution: 0, unfit: 0 });
+  const tabDefs: Record<TabId, (g: GroupRow) => boolean> = {
+    all: () => true,
+    installed: (g) => g.is_installed === 1,
+    uninstalled: (g) => g.is_catalog === 1 && g.is_installed === 0,
+    want: (g) => g.is_want === 1,
+  };
+  const tabs = {} as PanelAggregates["tabs"];
+  for (const tab of Object.keys(tabDefs) as TabId[]) {
+    const inTab = tabDefs[tab];
+    let count = 0;
+    const fit = emptyFit();
+    const catCounts = new Map<string, number>();
+    for (const g of groups) {
+      if (!inTab(g)) continue;
+      count += g.n;
+      if (g.fit === "fit" || g.fit === "caution" || g.fit === "unfit") fit[g.fit] += g.n;
+      if (g.category) catCounts.set(g.category, (catCounts.get(g.category) ?? 0) + g.n);
+    }
+    tabs[tab] = {
+      count,
+      fit,
+      categories: [...catCounts.entries()]
+        .map(([category, n]) => ({ category, label: categoryLabel(category), count: n }))
+        .sort((a, b) => zhCollator.compare(a.label, b.label)),
+    };
+  }
+  const fitUninstalled = emptyFit();
+  let uninstalled = 0;
+  let want = 0;
+  for (const g of groups) {
+    if (g.is_catalog === 1 && g.is_installed === 0) {
+      uninstalled += g.n;
+      if (g.fit === "fit" || g.fit === "caution" || g.fit === "unfit") {
+        fitUninstalled[g.fit] += g.n;
+      }
+    }
+    if (g.is_want === 1) want += g.n;
+  }
+  const aggregates: PanelAggregates = {
+    stats: {
+      installed: installedRows.length,
+      custom: installedRows.filter((r) => r.sourceType === "custom").length,
+      system: installedRows.filter((r) => r.sourceType === "system").length,
+      catalog: catalogCountRows[0]?.n ?? 0,
+      uninstalled,
+      want,
+      fitUninstalled,
+    },
+    tabs,
+  };
+  await setMeta(ctx, "panel_aggregates", JSON.stringify(aggregates));
+  await setMeta(ctx, "panel_agg_version", version);
+  return aggregates;
+}
+
+function escapeLike(q: string): string {
+  return q.replace(/[\\%_]/g, (ch) => `\\${ch}`);
+}
+
+export type ItemQuery = {
+  tab: TabId;
+  q: string;
+  category: string;
+  source: string;
+  fit: string;
+  sort: "stars" | "name";
+  offset: number;
+  limit: number;
+};
+
+function filterConditions(args: ItemQuery): SQL[] {
+  const conds: SQL[] = [];
+  if (args.tab === "installed") conds.push(sql`is_installed = 1`);
+  else if (args.tab === "uninstalled") conds.push(sql`is_catalog = 1 AND is_installed = 0`);
+  else if (args.tab === "want") conds.push(sql`is_want = 1`);
+  if (args.category) conds.push(sql`category = ${args.category}`);
+  if (args.source === "custom" || args.source === "system") {
+    conds.push(sql`source_type = ${args.source}`);
+  } else if (args.source) {
+    const sourceId = Number(args.source);
+    if (Number.isInteger(sourceId)) conds.push(sql`source_id = ${sourceId}`);
+  }
+  if (args.fit) conds.push(sql`fit = ${args.fit}`);
+  const q = args.q.trim().toLowerCase();
+  if (q) conds.push(sql`search_blob LIKE ${`%${escapeLike(q)}%`} ESCAPE '\\'`);
+  return conds;
+}
+
+function whereClause(conds: SQL[]): SQL {
+  return conds.length ? sql`WHERE ${sql.join(conds, sql` AND `)}` : sql``;
+}
+
+function pickDescription(candidates: (string | undefined)[]): string {
+  const present = candidates.filter((c): c is string => !!c);
+  return present.find((c) => !needsZh(c)) ?? present[0] ?? "";
+}
+
+function installedDto(s: typeof schema.installedSkills.$inferSelect) {
+  let reasons: string[] = [];
+  try {
+    const parsed = JSON.parse(s.healthReasons) as unknown;
+    if (Array.isArray(parsed)) reasons = parsed.map(String);
+  } catch {
+    reasons = [];
+  }
+  return {
+    id: s.id,
+    name: s.name,
+    folder: s.folder,
+    sourceType: s.sourceType,
+    category: s.category,
+    intro: s.intro,
+    introZh: s.introZh,
+    sourceUrl: s.sourceUrl,
+    sourceOrigin: s.sourceOrigin,
+    health: s.health,
+    healthReasons: reasons,
+    skillMdBytes: s.skillMdBytes,
+    hasScripts: s.hasScripts === 1,
+    hasReferences: s.hasReferences === 1,
+    hasTemplates: s.hasTemplates === 1,
+    mentionsKey: s.mentionsKey === 1,
+    callExample: s.callExample,
+    starsText: s.starsText,
+    starsNum: s.starsNum,
+    starsRepo: s.starsRepo,
+    starsKind: s.starsKind,
+    starsOrigin: s.starsOrigin,
+    starsCheckedAt: s.starsCheckedAt ? s.starsCheckedAt.toISOString() : null,
+  };
+}
+
+function catalogDto(c: typeof schema.catalogEntries.$inferSelect) {
+  return {
+    id: c.id,
+    sourceId: c.sourceId,
+    fullName: c.fullName,
+    repoName: c.repoName,
+    url: c.url,
+    starsText: c.starsText,
+    starsNum: c.starsNum,
+    starsCheckedAt: c.starsCheckedAt ? c.starsCheckedAt.toISOString() : null,
+    description: c.description,
+    descriptionZh: c.descriptionZh,
+    category: c.category,
+    safety: c.safety,
+    safetyUrl: c.safetyUrl,
+  };
+}
+
+export type PanelItem = {
+  key: string;
+  name: string;
+  fullName: string;
+  url: string;
+  category: string;
+  catLabel: string;
+  description: string;
+  installed: ReturnType<typeof installedDto> | null;
+  catalog: ReturnType<typeof catalogDto> | null;
+  mark: { key: string; starred: boolean; wantInstall: boolean; note: string } | null;
+  sourceStars: number;
+  fit: FitLevel;
+  fitReasons: string[];
+};
+
+// One page of the unified list: search / tab / category / source /
+// fit filtering and 星数/名称 sorting all happen in SQL; only the
+// page's rows are loaded in full and assembled into card DTOs.
+export async function queryItems(
+  ctx: Ctx,
+  args: ItemQuery,
+): Promise<{ total: number; items: PanelItem[] }> {
+  const db = ctx.db<typeof schema>();
+  const where = whereClause(filterConditions(args));
+  const order =
+    args.sort === "stars"
+      ? sql`ORDER BY rank_stars DESC, source_stars DESC, name COLLATE NOCASE ASC`
+      : sql`ORDER BY name COLLATE NOCASE ASC`;
+  type PageRow = { catalog_id: number | null; installed_id: number | null };
+  const union = itemsUnion(args.q.trim().length > 0);
+  const [countRows, pageRows] = await Promise.all([
+    db.all(sql`SELECT COUNT(*) AS n FROM (${union}) ${where}`) as Promise<
+      { n: number }[]
+    >,
+    db.all(
+      sql`SELECT catalog_id, installed_id FROM (${union}) ${where} ${order}
+          LIMIT ${args.limit} OFFSET ${args.offset}`,
+    ) as Promise<PageRow[]>,
+  ]);
+  const total = countRows[0]?.n ?? 0;
+  if (!pageRows.length) return { total, items: [] };
+
+  const catalogIds = pageRows
+    .map((r) => r.catalog_id)
+    .filter((id): id is number => id !== null);
+  const installedIds = [
+    ...new Set(
+      pageRows.map((r) => r.installed_id).filter((id): id is number => id !== null),
+    ),
+  ];
+  const [catalogRows, installedRows] = await Promise.all([
+    catalogIds.length
+      ? db
+          .select()
+          .from(schema.catalogEntries)
+          .where(inArray(schema.catalogEntries.id, catalogIds))
+      : Promise.resolve([]),
+    installedIds.length
+      ? db
+          .select()
+          .from(schema.installedSkills)
+          .where(inArray(schema.installedSkills.id, installedIds))
+      : Promise.resolve([]),
+  ]);
+  const catalogById = new Map(catalogRows.map((c) => [c.id, c]));
+  const installedById = new Map(installedRows.map((s) => [s.id, s]));
+  const sourceIds = [...new Set(catalogRows.map((c) => c.sourceId))];
+  const markKeys = [
+    ...new Set([
+      ...catalogRows.map((c) => c.fullName.toLowerCase()),
+      ...installedRows.map((s) => s.folder.toLowerCase()),
+    ]),
+  ];
+  const [sourceRows, markRows] = await Promise.all([
+    sourceIds.length
+      ? db.select().from(schema.sources).where(inArray(schema.sources.id, sourceIds))
+      : Promise.resolve([]),
+    markKeys.length
+      ? db
+          .select()
+          .from(schema.userMarks)
+          .where(inArray(schema.userMarks.markKey, markKeys))
+      : Promise.resolve([]),
+  ]);
+  const sourceById = new Map(sourceRows.map((s) => [s.id, s]));
+  const marks = new Map(markRows.map((m) => [m.markKey, m]));
+
+  const items: PanelItem[] = [];
+  for (const row of pageRows) {
+    const cat = row.catalog_id !== null ? catalogById.get(row.catalog_id) : undefined;
+    const inst =
+      row.installed_id !== null ? installedById.get(row.installed_id) : undefined;
+    if (!cat && !inst) continue;
+    const key = cat ? cat.fullName.toLowerCase() : (inst?.folder.toLowerCase() ?? "");
+    const markRow =
+      marks.get(key) ?? (inst ? marks.get(inst.folder.toLowerCase()) : undefined);
+    const category = cat?.category || inst?.category || "";
+    const fit: FitLevel = inst
+      ? "fit"
+      : cat && (cat.fitLevel === "fit" || cat.fitLevel === "caution" || cat.fitLevel === "unfit")
+        ? cat.fitLevel
+        : "caution";
+    let fitReasons: string[] = [];
+    if (inst) {
+      fitReasons = [
+        inst.mentionsKey === 1
+          ? "已安装在用（提及 API Key / 付费，装时已确认）"
+          : "已安装在用",
+      ];
+    } else if (cat) {
+      try {
+        const parsed = JSON.parse(cat.fitReasons) as unknown;
+        if (Array.isArray(parsed)) fitReasons = parsed.map(String);
+      } catch {
+        fitReasons = [];
+      }
+    }
+    items.push({
+      key,
+      name: cat ? cat.repoName : (inst?.folder ?? ""),
+      fullName: cat ? cat.fullName : (inst?.folder ?? ""),
+      url: cat ? cat.url : (inst?.sourceUrl ?? ""),
+      category,
+      catLabel: category ? (cat?.catLabel || categoryLabel(category)) : "",
+      description: pickDescription([
+        cat?.descriptionZh,
+        inst?.introZh,
+        cat?.description,
+        inst?.intro,
+      ]),
+      installed: inst ? installedDto(inst) : null,
+      catalog: cat ? catalogDto(cat) : null,
+      mark: markRow
+        ? {
+            key,
+            starred: markRow.starred === 1,
+            wantInstall: markRow.wantInstall === 1,
+            note: markRow.note,
+          }
+        : null,
+      // The displayed 源仓库 stars (see DISPLAYED_SOURCE_STARS_EXPR):
+      // same-source subdirectory -> the source repo's stars;
+      // cross-repo subdirectory -> the parent stars on the entry.
+      sourceStars: (() => {
+        if (!cat || !cat.url.includes("/tree/")) return 0;
+        const source = sourceById.get(cat.sourceId);
+        const prefix = source
+          ? `https://github.com/${source.ownerRepo.toLowerCase()}/tree/`
+          : "";
+        const sameSource =
+          source && cat.url.toLowerCase().startsWith(prefix)
+            ? source.starsNum
+            : 0;
+        return Math.max(sameSource, cat.starsText ? cat.starsNum : 0);
+      })(),
+      fit,
+      fitReasons,
+    });
+  }
+  return { total, items };
+}
+
+export type FilterCounts = {
+  // Faceted counts for the filter sheets: each dimension's numbers
+  // reflect every OTHER active filter (tab, search, and the other
+  // two dimensions) but not its own, so the number next to an option
+  // is exactly how many rows picking it would show. Options with 0
+  // under the current filters are omitted entirely.
+  categories: { category: string; label: string; count: number }[];
+  categoryTotal: number;
+  fit: Record<FitLevel, number>;
+  fitTotal: number;
+  sources: {
+    total: number;
+    custom: number;
+    system: number;
+    byId: { sourceId: number; count: number }[];
+  };
+};
+
+export async function filterCounts(
+  ctx: Ctx,
+  args: Pick<ItemQuery, "tab" | "q" | "category" | "source" | "fit">,
+): Promise<FilterCounts> {
+  const db = ctx.db<typeof schema>();
+  // Tab + search go into SQL; category/source/fit are applied per
+  // facet below, so one grouped scan serves all three sheets.
+  const where = whereClause(
+    filterConditions({
+      ...args,
+      category: "",
+      source: "",
+      fit: "",
+      sort: "stars",
+      offset: 0,
+      limit: 1,
+    }),
+  );
+  type GroupRow = {
+    category: string;
+    fit: string;
+    source_id: number | null;
+    source_type: string | null;
+    n: number;
+  };
+  const groups = (await db.all(
+    sql`SELECT category, fit, source_id, source_type, COUNT(*) AS n
+        FROM (${itemsUnion(args.q.trim().length > 0)}) ${where}
+        GROUP BY category, fit, source_id, source_type`,
+  )) as GroupRow[];
+
+  const sourceIdWanted =
+    args.source && args.source !== "custom" && args.source !== "system"
+      ? Number(args.source)
+      : null;
+  const matchSource = (g: GroupRow) =>
+    !args.source ||
+    (args.source === "custom" || args.source === "system"
+      ? g.source_type === args.source
+      : g.source_id === sourceIdWanted);
+  const matchCategory = (g: GroupRow) => !args.category || g.category === args.category;
+  const matchFit = (g: GroupRow) => !args.fit || g.fit === args.fit;
+
+  const catCounts = new Map<string, number>();
+  let categoryTotal = 0;
+  const fit: Record<FitLevel, number> = { fit: 0, caution: 0, unfit: 0 };
+  let fitTotal = 0;
+  const sources = { total: 0, custom: 0, system: 0, byId: [] as { sourceId: number; count: number }[] };
+  const byId = new Map<number, number>();
+  for (const g of groups) {
+    if (matchSource(g) && matchFit(g)) {
+      categoryTotal += g.n;
+      if (g.category) catCounts.set(g.category, (catCounts.get(g.category) ?? 0) + g.n);
+    }
+    if (matchSource(g) && matchCategory(g)) {
+      fitTotal += g.n;
+      if (g.fit === "fit" || g.fit === "caution" || g.fit === "unfit") fit[g.fit] += g.n;
+    }
+    if (matchCategory(g) && matchFit(g)) {
+      sources.total += g.n;
+      if (g.source_type === "custom") sources.custom += g.n;
+      if (g.source_type === "system") sources.system += g.n;
+      if (g.source_id !== null) byId.set(g.source_id, (byId.get(g.source_id) ?? 0) + g.n);
+    }
+  }
+  sources.byId = [...byId.entries()]
+    .filter(([, n]) => n > 0)
+    .map(([sourceId, count]) => ({ sourceId, count }));
+  return {
+    categories: [...catCounts.entries()]
+      .filter(([, n]) => n > 0)
+      .map(([category, n]) => ({ category, label: categoryLabel(category), count: n }))
+      .sort((a, b) => zhCollator.compare(a.label, b.label)),
+    categoryTotal,
+    fit,
+    fitTotal,
+    sources,
+  };
+}
+
+// Search-box suggestions: name / fullName / category-label matches,
+// name-prefix first then by displayed stars, deduped by name.
+export async function suggestItems(
+  ctx: Ctx,
+  rawQ: string,
+): Promise<{ key: string; name: string; installed: boolean; catLabel: string }[]> {
+  const q = rawQ.trim().toLowerCase();
+  if (!q) return [];
+  const db = ctx.db<typeof schema>();
+  type Row = {
+    item_key: string;
+    name: string;
+    category: string;
+    cat_label: string;
+    is_installed: number;
+  };
+  const rows = (await db.all(
+    sql`SELECT item_key, name, category, cat_label, is_installed FROM (${itemsUnion()})
+        WHERE suggest_blob LIKE ${`%${escapeLike(q)}%`} ESCAPE '\\'
+        ORDER BY CASE WHEN lower(name) LIKE ${`${escapeLike(q)}%`} ESCAPE '\\' THEN 0 ELSE 1 END,
+          rank_stars DESC, source_stars DESC, name COLLATE NOCASE ASC
+        LIMIT 30`,
+  )) as Row[];
+  const seen = new Set<string>();
+  const out: { key: string; name: string; installed: boolean; catLabel: string }[] = [];
+  for (const r of rows) {
+    const nameKey = r.name.toLowerCase();
+    if (seen.has(nameKey)) continue;
+    seen.add(nameKey);
+    out.push({
+      key: r.item_key,
+      name: r.name,
+      installed: r.is_installed === 1,
+      catLabel: r.cat_label || (r.category ? categoryLabel(r.category) : ""),
+    });
+    if (out.length >= 6) break;
+  }
+  return out;
+}

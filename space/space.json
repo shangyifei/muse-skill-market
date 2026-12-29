@@ -1,0 +1,8 @@
+{
+  "description": "管理已安装和未安装的skill，可添加源收录。",
+  "entry": "client/dist/index.html",
+  "name": "Skills管理面板",
+  "platformVersion": 33,
+  "runtime": "typescript",
+  "slug": "skillsguan-li-mian-ban"
+}

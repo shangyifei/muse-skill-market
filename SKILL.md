@@ -1,6 +1,6 @@
 ---
 name: muse-skill-market
-description: 技能集市（muse-skill-market）。用户说打开技能集市、做 skills 管理面板、skill 太多记不清、想看已安装和未安装的 skill、找新 skill、加 skill 源、判断哪些 skill 适合 Muse 使用、标记想装时使用。带现成面板代码（panel/），安装时直接导入代码不重新构建；渐进式：先秒级出面板和已装+缓存目录，五源并行拉取后台补全。盘点本机已安装技能，整表收录五个公开目录源（含 Composio 清单与 agent-skills-hub 公开索引），服务端分页缓存、异步入库进度、已安装星数解析与记忆来源回填，已装未装分开，中文分类、Muse 适配标记（适合/谨慎/不适合）、搜索筛选，生成手机电脑都能看的管理面板。只读盘点，不擅自安装任何 skill，安装前必须审计并经用户确认。创建空间时固定使用仓库根目录 icon.webp 作图标，不随机生成。
+description: 技能集市（muse-skill-market）。用户说打开技能集市、做 skills 管理面板、skill 太多记不清、想看已安装和未安装的 skill、找新 skill、加 skill 源、判断哪些 skill 适合 Muse 使用、标记想装时使用。带线上原版面板源码（space/，React Space，21个动作），安装时逐字节复制不重新构建；渐进式：先秒级出面板和已装+缓存目录，五源并行拉取后台补全。盘点本机已安装技能，整表收录五个公开目录源（含 Composio 清单与 agent-skills-hub 公开索引），服务端分页缓存、异步入库进度、已安装星数解析与记忆来源回填，已装未装分开，中文分类、Muse 适配标记（适合/谨慎/不适合）、搜索筛选，生成手机电脑都能看的管理面板。只读盘点，不擅自安装任何 skill，安装前必须审计并经用户确认。创建空间时固定使用仓库根目录 icon.webp 作图标，不随机生成。
 ---
 
 # 技能集市（muse-skill-market）
@@ -66,17 +66,17 @@ python3 scripts/inventory.py --json catalog.json --md catalog.md
 - `--no-fetch`：只盘点已安装。
 - 合并去重：已安装标「已安装」，目录里有但没装标「未安装」；每条打 Muse 适配标记并附判定依据，分类映射成中文。拉取失败的源在 `summary.sources` 标明 `state=failed` 和 error，并保留其缓存旧数据，不静默丢弃、不拿失败当空目录。
 
-### 2. 导入面板代码（不重新构建）
+### 2. 导入线上原版源码（逐字节复制，不重新构建）
 
-本 skill 自带现成面板代码 `panel/`（index.html / styles.css / app.js / space-transport.js / space-actions.ts，server.py 仅本地运行，说明见 panel/README.md）。用户说「打开技能集市 / 做 skills 管理面板 / 看看有什么 skill 能装」时，**直接导入 panel/ 这套代码**创建 Muse 空间（Space），图标固定使用仓库根目录 `icon.webp`（橙色购物袋装星星与技能卡片），禁止随机生成或更换图标；样式交互原样照用，禁止按规格重新生成 UI、禁止改颜色圆角列宽——重新构建就是慢和丑的来源。服务端直接复制 panel/space-actions.ts 的 Space 动作（Space 跑不了 server.py，不要自己逐接口翻译）；前端三件套逐字节复制，接口靠 space-transport.js 垫片转动作。用第一阶段的 catalog.json 先出页面，手机电脑都适配；后续 `source_done` 事件逐源增量补进面板：
+`space/` 就是线上技能集市面板的原版源码（React 客户端 + Space 服务端动作 + Drizzle 迁移），不是按规格重写的仿版。用户说「打开技能集市 / 做 skills 管理面板」时，**把 `space/` 整个目录逐字节复制成 Muse 空间（Space）**，图标固定使用仓库根目录 `icon.webp`（橙色购物袋装星星与技能卡片，`space/icon.webp` 同一份），禁止随机生成或更换图标，禁止按规格重新生成 UI、禁止改颜色/圆角/文案/动作——重新构建就是慢和丑、和原版不一样的来源。
 
-- 顶部概览：已安装数（自定义/系统）、目录收录数与源数、未安装数、想装数、未装适配分布
-- 全部/已安装/未安装/想装四页签，搜索带联想和清除，分类/来源/适配/排序筛选，筛选状态可见可一键清
-- 每张卡：skill 名、星数（有才显示）、已装/未装、中文分类、适配标记、安全评级、中文简介
-- 已装的复制调用示例，未装的复制安装请求，复制后提示粘到和 Muse 的对话；想装开关两态分明
-- 源管理：添加/同步/移除源；重新盘点按钮
-- 数据增量更新：点想装、查星数、翻译进度只回传变化的条目，不整包重拉七万条
-- 渐进式渲染：`complete=false` 时顶部显示「目录同步中 x/5 源」细进度，已到的源先上架、未到的源计数显示「同步中」不显示 0；补全过程不重置搜索词、滚动位置和想装标记
+只许三处与原版不同（白名单，其余哈希必须一致，见 `space/CHECKSUMS.sha256`）：
+
+1. `space/server/src/seed.ts`：仓库里是空种子。安装时先用 `scripts/inventory.py --no-fetch` 盘点**安装者本人**的已安装 skill，把结果按 seed.ts 注释的形状写进去再首次构建；禁止带入任何其他人的已装清单。
+2. `space/server/src/actions.ts` 的 `MEMORY_SOURCES`：仓库里是空映射。只许从安装者本人的记忆/安装记录回填有证据的来源，无证据留空不猜。
+3. `space/space.json` 的 `slug` 与 `package.json` 的 `name`：可按新空间调整；`@hatch/space-sdk` 的 `file:/opt/...` 依赖由 Muse 平台提供。
+
+复制后先校验哈希（`cd space && sha256sum -c CHECKSUMS.sha256`，白名单三处除外并逐项声明），再构建。首屏先出已装清单，默认五源后台异步入库、顶部显示进度，先入完先上架，不等全量。
 
 ### 3. 想装与安装
 
@@ -106,27 +106,16 @@ python3 scripts/inventory.py --json catalog.json --md catalog.md
 - **筛选计数按已选过滤**：分类/来源/适配抽屉里每个选项的条数，叠加当前页签、搜索词和另外两个已选筛选后在服务端重算，显示数 = 点选后实际筛出数；计数为 0 的选项隐藏，分类搜索「共 N 个」只算过滤后有条目的分类；抽屉提示数量已按当前筛选统计。
 - **星数排序统一规则**：独立仓库与已装条目按卡片显示星数降序（已装源仓库星数计入）；未装子目录 skill 一律排在独立仓库之后，彼此按显示的源仓库星数降序；同类条目同规则，不许一部分子目录把源仓库星当自身星数、另一部分不计；无星数排最后，不当 0 星混排。排序说明里写明该规则。
 
-## 构建硬要求（慢和丑都是不合格）
+## 完全一致验收清单（每个用户装出来都一样）
 
-**第一要求：直接导入 panel/ 现成代码，不重新构建；空间图标固定用仓库根目录 `icon.webp`，不随机生成。** 样式一致靠代码，不靠规格复述。只有运行环境确实无法导入代码时，才退回按 references/panel-spec.md 硬规格生成，并逐项声明差异。
+构建完逐项自检，汇报逐项写 ✅/❌，有 ❌ 修完再交付：
 
-别人拉本仓库构建时最容易犯两个错：等五源拉完才出页面（慢）、不按规格自由发挥样式（丑）。两者都禁止：
-
-1. **先出页面再补全**：首屏只用已安装清单 + 已入库/缓存目录，秒级显示；五源后台并行异步入库，先入完先上架，顶部常驻总进度 + 每源进度。禁止全屏 loading、禁止等全量、禁止整表下发前端。
-2. **样式照抄硬规格**：references/panel-spec.md「硬规格」一节的设计令牌、布局数值、按钮列宽、页签四等分、手机/电脑适配逐项照抄，禁止自创配色、禁止顶部四个统计大卡片、禁止按钮随文案变宽。
-3. **服务端分页**：查询/搜索/筛选/排序/分页全服务端，前端只拉当前页 60 条。
-4. **验收清单**：构建完按 panel-spec.md 末尾清单逐项自检，汇报时逐项写 ✅/❌，有 ❌ 修完再交付，不许把没自检的面板交出去。
-
-## 完全一致硬要求（别人构建必须和原版一模一样）
-
-实测教训：样式数值照抄了，首屏仍不像——概览文案被加长、卡片没星数没中文简介、服务端逐接口翻译又慢又走样。以下五条是门禁，违反任意一条即不合格、必须重做，不许声明差异蒙混：
-
-1. **概览文案写死三行，不许加长。** 逐字照抄模板，只替换数字：
-   - 第 1 行「已安装 N（自定义 X · 系统 Y）」
-   - 第 2 行「目录 N（M 个源）· 盘点于 MM/DD HH:mm」
-   - 第 3 行「未装适配：适合 a · 谨慎 b · 不适合 c」
-   禁止加第四行、禁止把口径/说明/免责塞进概览、禁止改措辞。手机上概览超过三行就是错。
-2. **口径标注只放源管理。** 「只统计顶层 SKILL.md」「嵌套子技能未计入」「hub 只收公开索引 ≥5 星、全量不授权转载」「子目录显示源仓库星数」等一切口径说明，只许出现在源管理抽屉（panel/app.js 的 openSources 已写好），概览、卡片、页签附近一律不许出现。
-3. **星数和中文简介必须有，空着不许交付。** 当前页每张卡：星数必须显示（独立仓库查自身、子目录标「源仓库 ★」、系统自带除外），实在查不到显示「星数查不到 · 去搜 ↗」，禁止空白、禁止编造；简介必须中文主显示，英文原文只进详情标「原文描述」，禁止英文主显示、禁止简介重复 skill 名字、禁止空简介。服务端在返回当前页前补齐（space-actions.ts 的 ensureStarsForPage / ensureZhForPage，当前页优先、结果缓存、同步不冲掉）；补齐前占位只能是「★ 查询中」「简介翻译中…」，且后台队列必须真的在补。
-4. **服务端用 Space 动作版代码，不许自己翻译。** Muse Space 跑不了 panel/server.py（普通 Python 服务端），以前构建者逐接口翻译是慢和走样的主因。现在直接复制 panel/space-actions.ts：动作名 getPanel / queryItems / getFilterCounts / suggestItems / setWant / getSources / importCatalog、参数、返回形状、SQL、星数排序与 server.py 一一对应。构建者只许把 Store 的 query/execute 两个函数接到 Space 数据库、注入查星数和翻译两个函数，其余逐字复制。server.py 只作本地单独运行用。
-5. **前端文件直接复制，逐字节不许改。** panel/index.html、panel/styles.css、panel/app.js、panel/space-transport.js、panel/space-actions.ts 原样复制进 Space，复制后按 panel/CHECKSUMS.sha256 校验哈希一致；禁止改颜色/圆角/列宽/文案、禁止按规格重新生成 UI、禁止为了接接口改 app.js——app.js 的 fetch('/api/...') 由 space-transport.js 垫片转到 Space 动作，构建者只加垫片接线（把动作挂到 window.__SKILL_MARKET_ACTIONS__）。
+- [ ] `space/` 逐字节复制，`sha256sum -c CHECKSUMS.sha256` 通过（白名单三处逐项声明：seed.ts 本人盘点、MEMORY_SOURCES 本人回填、slug/package name）
+- [ ] 服务端动作共 21 个：getPanel、queryItems、getFilterCounts、suggestItems、ensureServerIndex、seedInitial、ensureSources、ensureBigSources、ensureMemorySources、addSource、syncSource、removeSource、setMark、refreshInventory、saveInventory、translateVisible、fetchStarsVisible、fetchInstalledStars、setInstalledSource、translateBacklog、refreshAll
+- [ ] 图标是固定 `icon.webp`（橙色购物袋装星星与技能卡片），未随机生成
+- [ ] 概览三行原文案只换数字，口径标注只在源管理里，手机首屏不撑长
+- [ ] 四页签全部/已安装/未安装/想装，分类/来源/适配/星数四筛选，筛选计数按已选过滤、0 条选项隐藏
+- [ ] 卡片有星数（子目录标「源仓库 ★」、查不到显示「星数查不到 · 去搜 ↗」）和中文简介，星数排序按显示数字降序
+- [ ] 服务端分页每页 60 条，搜索联想、想装/备注、重新盘点保标记、源增删同步、深色模式、手机底部抽屉/电脑弹窗都可用
+- [ ] 默认五源齐全，hub 只收公开索引 ≥5 星并标注口径；入库异步带顶部进度，先入完先上架，入库不堵面板
+- [ ] 仓库与面板里无任何个人数据：无他人已装清单、无收藏备注、无账号信息
