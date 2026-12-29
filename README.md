@@ -1,5 +1,7 @@
 # 技能集市（muse-skill-market）
 
+[中文](README.md) | [English](README.en.md)
+
 给 Muse 装了上百个 Skill，又想看看全网还有什么能装？这个技能把**已安装**和**未安装**放在同一张面板上：装了什么、没装什么、哪些适合 Muse、哪些想装，一目了然。
 
 **带线上原版源码，安装时由大模型逐字节复制并构建**：`space/` 就是线上技能集市面板的原版源码（React 客户端 + Space 服务端 21 个动作 + 数据库迁移），带哈希校验清单。安装不是把现成面板一键导入：首次使用时，Muse（大模型）会读取 `space/` 源码、逐字节复制（白名单三处除外，见 SKILL.md），再通过 Muse 平台构建成 Space。**这一步需要时间，通常要几分钟（以实际构建为准），不是秒开。**这样做的好处是每个用户装出来和原版完全一致，差异只剩各自的已装清单和目录数字。
@@ -126,7 +128,8 @@ python3 scripts/inventory.py --no-fetch   # 只盘点已安装，不拉源
 ```
 muse-skill-market/
 ├── SKILL.md                    # 技能说明书（触发词、工作流程、铁律）
-├── README.md
+├── README.md                   # 中文 README（本文件）
+├── README.en.md                # 英文 README
 ├── LICENSE                     # MIT
 ├── icon.webp                   # 预留图标：橙色购物袋装星星与技能卡片（Muse 暂不支持自定义，先保留）
 ├── assets/
