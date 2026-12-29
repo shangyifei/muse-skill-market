@@ -11,21 +11,29 @@
 | `index.html` | 面板结构：概览文字行、搜索、四页签、四筛选、卡片列表、抽屉 |
 | `styles.css` | 设计令牌与布局数值（照 `references/panel-spec.md` 硬规格，勿改） |
 | `app.js` | 前端：服务端分页、筛选计数、入库进度轮询、想装增量、复制提示 |
-| `server.py` | 服务端：零依赖（标准库 + SQLite），分块异步入库、搜索/筛选/排序/分页、想装存储 |
+| `space-transport.js` | 传输垫片：把 app.js 的 fetch('/api/...') 转到 Space 动作，前端不用改 |
+| `space-actions.ts` | Space 动作版服务端：与 server.py 接口/SQL/排序一一对应，直接复制，只接 Store 两函数 |
+| `CHECKSUMS.sha256` | 前端五文件校验和，复制后逐字节校验一致 |
+| `server.py` | 本地单独运行用服务端（标准库 + SQLite）；Space 里跑不了，不要拿它逐接口翻译 |
 
 ## 在 Muse 里导入
 
 对 Muse 说「打开技能集市」时，构建者必须：
 
-1. 原样使用本目录 `index.html` / `styles.css` / `app.js` 作为面板前端，
-   不改颜色、圆角、列宽、间距，不加统计大卡片。
-2. 服务端按 `server.py` 的接口实现（或直接运行它）：`getPanel` 计数概览、
-   `queryItems` 当前页 60 条、`getFilterCounts` 按已选筛选计数 0 条隐藏、
-   `suggestItems` 联想、想装增量写入。目录七万量级禁止整表下发前端。
-3. 数据先行：先跑 `scripts/inventory.py --fast` 秒级出已装+缓存，
+1. 前端五文件（`index.html` / `styles.css` / `app.js` /
+   `space-transport.js` / `space-actions.ts`）逐字节直接复制，复制后按
+   `CHECKSUMS.sha256` 校验哈希；不改颜色、圆角、列宽、间距、文案，
+   不加统计大卡片，不按规格重新生成 UI。
+2. 服务端直接复制 `space-actions.ts`（Space 跑不了 `server.py`，禁止自己
+   逐接口翻译）：只把 Store 的 query/execute 接到 Space 数据库、注入查
+   星数与翻译函数，再把动作挂到 `window.__SKILL_MARKET_ACTIONS__`，
+   垫片自动把 app.js 的 fetch 转成动作调用。目录七万量级禁止整表下发。
+3. 概览写死三行不许加长，口径标注只放源管理；当前页星数与中文简介
+   必须补齐，空着不许交付（细则见 SKILL.md「完全一致硬要求」）。
+4. 数据先行：先跑 `scripts/inventory.py --fast` 秒级出已装+缓存，
    面板先显示；五源后台并行拉取、分块入库，顶部常驻总进度+每源进度，
    先入完先上架，不等全量、不全屏转圈。
-4. 交付前按 `references/panel-spec.md` 验收清单逐项自检并汇报 ✅/❌。
+5. 交付前按 `references/panel-spec.md` 验收清单逐项自检并汇报 ✅/❌。
 
 ## 本地单独运行（可选）
 

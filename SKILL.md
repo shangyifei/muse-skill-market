@@ -68,7 +68,7 @@ python3 scripts/inventory.py --json catalog.json --md catalog.md
 
 ### 2. 导入面板代码（不重新构建）
 
-本 skill 自带现成面板代码 `panel/`（index.html / styles.css / app.js / server.py，说明见 panel/README.md）。用户说「打开技能集市 / 做 skills 管理面板 / 看看有什么 skill 能装」时，**直接导入 panel/ 这套代码**创建 Muse 空间（Space），图标固定使用仓库根目录 `icon.webp`（橙色购物袋装星星与技能卡片），禁止随机生成或更换图标；样式交互原样照用，禁止按规格重新生成 UI、禁止改颜色圆角列宽——重新构建就是慢和丑的来源。服务端按 panel/server.py 的接口落地（或直接运行它）。用第一阶段的 catalog.json 先出页面，手机电脑都适配；后续 `source_done` 事件逐源增量补进面板：
+本 skill 自带现成面板代码 `panel/`（index.html / styles.css / app.js / space-transport.js / space-actions.ts，server.py 仅本地运行，说明见 panel/README.md）。用户说「打开技能集市 / 做 skills 管理面板 / 看看有什么 skill 能装」时，**直接导入 panel/ 这套代码**创建 Muse 空间（Space），图标固定使用仓库根目录 `icon.webp`（橙色购物袋装星星与技能卡片），禁止随机生成或更换图标；样式交互原样照用，禁止按规格重新生成 UI、禁止改颜色圆角列宽——重新构建就是慢和丑的来源。服务端直接复制 panel/space-actions.ts 的 Space 动作（Space 跑不了 server.py，不要自己逐接口翻译）；前端三件套逐字节复制，接口靠 space-transport.js 垫片转动作。用第一阶段的 catalog.json 先出页面，手机电脑都适配；后续 `source_done` 事件逐源增量补进面板：
 
 - 顶部概览：已安装数（自定义/系统）、目录收录数与源数、未安装数、想装数、未装适配分布
 - 全部/已安装/未安装/想装四页签，搜索带联想和清除，分类/来源/适配/排序筛选，筛选状态可见可一键清
@@ -116,3 +116,17 @@ python3 scripts/inventory.py --json catalog.json --md catalog.md
 2. **样式照抄硬规格**：references/panel-spec.md「硬规格」一节的设计令牌、布局数值、按钮列宽、页签四等分、手机/电脑适配逐项照抄，禁止自创配色、禁止顶部四个统计大卡片、禁止按钮随文案变宽。
 3. **服务端分页**：查询/搜索/筛选/排序/分页全服务端，前端只拉当前页 60 条。
 4. **验收清单**：构建完按 panel-spec.md 末尾清单逐项自检，汇报时逐项写 ✅/❌，有 ❌ 修完再交付，不许把没自检的面板交出去。
+
+## 完全一致硬要求（别人构建必须和原版一模一样）
+
+实测教训：样式数值照抄了，首屏仍不像——概览文案被加长、卡片没星数没中文简介、服务端逐接口翻译又慢又走样。以下五条是门禁，违反任意一条即不合格、必须重做，不许声明差异蒙混：
+
+1. **概览文案写死三行，不许加长。** 逐字照抄模板，只替换数字：
+   - 第 1 行「已安装 N（自定义 X · 系统 Y）」
+   - 第 2 行「目录 N（M 个源）· 盘点于 MM/DD HH:mm」
+   - 第 3 行「未装适配：适合 a · 谨慎 b · 不适合 c」
+   禁止加第四行、禁止把口径/说明/免责塞进概览、禁止改措辞。手机上概览超过三行就是错。
+2. **口径标注只放源管理。** 「只统计顶层 SKILL.md」「嵌套子技能未计入」「hub 只收公开索引 ≥5 星、全量不授权转载」「子目录显示源仓库星数」等一切口径说明，只许出现在源管理抽屉（panel/app.js 的 openSources 已写好），概览、卡片、页签附近一律不许出现。
+3. **星数和中文简介必须有，空着不许交付。** 当前页每张卡：星数必须显示（独立仓库查自身、子目录标「源仓库 ★」、系统自带除外），实在查不到显示「星数查不到 · 去搜 ↗」，禁止空白、禁止编造；简介必须中文主显示，英文原文只进详情标「原文描述」，禁止英文主显示、禁止简介重复 skill 名字、禁止空简介。服务端在返回当前页前补齐（space-actions.ts 的 ensureStarsForPage / ensureZhForPage，当前页优先、结果缓存、同步不冲掉）；补齐前占位只能是「★ 查询中」「简介翻译中…」，且后台队列必须真的在补。
+4. **服务端用 Space 动作版代码，不许自己翻译。** Muse Space 跑不了 panel/server.py（普通 Python 服务端），以前构建者逐接口翻译是慢和走样的主因。现在直接复制 panel/space-actions.ts：动作名 getPanel / queryItems / getFilterCounts / suggestItems / setWant / getSources / importCatalog、参数、返回形状、SQL、星数排序与 server.py 一一对应。构建者只许把 Store 的 query/execute 两个函数接到 Space 数据库、注入查星数和翻译两个函数，其余逐字复制。server.py 只作本地单独运行用。
+5. **前端文件直接复制，逐字节不许改。** panel/index.html、panel/styles.css、panel/app.js、panel/space-transport.js、panel/space-actions.ts 原样复制进 Space，复制后按 panel/CHECKSUMS.sha256 校验哈希一致；禁止改颜色/圆角/列宽/文案、禁止按规格重新生成 UI、禁止为了接接口改 app.js——app.js 的 fetch('/api/...') 由 space-transport.js 垫片转到 Space 动作，构建者只加垫片接线（把动作挂到 window.__SKILL_MARKET_ACTIONS__）。

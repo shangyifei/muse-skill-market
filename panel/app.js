@@ -43,7 +43,13 @@ function query(extra = {}) {
   return p.toString();
 }
 
-/* ---------- 概览 + 入库进度 ---------- */
+/* ---------- 概览 + 入库进度 ----------
+   概览文案写死三行，逐字照抄，不许加长、不许加第四行：
+   第1行「已安装 N（自定义 X · 系统 Y）」
+   第2行「目录 N（M 个源）· 盘点于 MM/DD HH:mm」
+   第3行「未装适配：适合 a · 谨慎 b · 不适合 c」
+   口径标注（只统计顶层 SKILL.md、hub 公开索引 ≥5 星、嵌套子技能未计入等）
+   一律只放源管理抽屉，禁止塞进概览——加长概览是首屏不像原版的主因。 */
 async function loadPanel() {
   const d = await api("/api/panel");
   $("ovInstalled").textContent =
@@ -79,9 +85,10 @@ async function loadPanel() {
 function starsHtml(e) {
   if (e.stars != null)
     return `<span class="stars">${e.stars_kind === "source-repo" ? "源仓库 " : ""}★ ${fmtStars(e.stars)}</span>`;
-  if (e.installed && e.installed_kind === "custom" && e.github_search_url)
+  if (e.installed && e.installed_kind === "system") return ""; // 系统自带不显示星数
+  if (e.github_search_url)
     return `<span class="stars"><a href="${esc(e.github_search_url)}" target="_blank" rel="noopener" data-stop>星数查不到 · 去搜 ↗</a></span>`;
-  return "";
+  return `<span class="stars">★ 查询中</span>`; // 星数必须有：未查到不许空着，服务端当前页补齐
 }
 function cardHtml(e) {
   const risk = RISK_LABEL[e.risk];
@@ -93,7 +100,7 @@ function cardHtml(e) {
       <span class="tag">${esc(e.category_zh || "未分类")}</span>
       ${risk ? `<span class="tag ${risk[1]}">${risk[0]}</span>` : ""}
     </div>
-    <p class="desc">${esc(e.description_zh || e.description || "")}</p>
+    <p class="desc">${esc(e.description_zh || (e.description && e.description !== e.name ? "简介翻译中…" : "简介待补…"))}</p>
     <div class="card-actions">
       <button type="button" class="btn-main" data-copy>${e.installed ? "复制调用示例" : "复制安装请求"}</button>
       <button type="button" class="btn-want${e.want ? " on" : ""}" data-want>${e.want ? "✓ 想装" : "+ 想装"}</button>
@@ -159,8 +166,8 @@ async function openFilter(kind) {
 function openDetail(e) {
   const risk = RISK_LABEL[e.risk];
   openDrawer(e.name, `<div class="detail">
-    <div><div class="label">干什么的</div><p>${esc(e.description_zh || e.description || "（无简介）")}</p>
-    ${e.description_zh && e.description ? `<div class="label">原文描述</div><p>${esc(e.description)}</p>` : ""}</div>
+    <div><div class="label">干什么的</div><p>${esc(e.description_zh || "简介翻译中…")}</p>
+    ${e.description && e.description !== e.name ? `<div class="label">原文描述</div><p>${esc(e.description)}</p>` : ""}</div>
     <div><div class="label">Muse 适配</div><p>${esc(e.fit_label || "")} — ${esc(e.fit_reason || "")}（初筛，装前审计）</p></div>
     <div><div class="label">星数 / 安全 / 许可</div><p>${e.stars != null ? (e.stars_kind === "source-repo" ? "源仓库 ★ " : "★ ") + fmt(e.stars) : "星数未知"}${risk ? " · " + risk[0] : ""}${e.license ? " · " + esc(e.license) : ""}</p>
     ${e.source_origin === "memory" ? "<p>来源：记忆/安装记录</p>" : ""}
@@ -174,7 +181,8 @@ async function openSources() {
   const d = await api("/api/sources");
   openDrawer("源管理", (d.sources || []).map((s) =>
     `<div class="option"><span>${esc(s.name)}<br><small>${esc(s.repo || "")}</small></span><span class="count">${s.count != null ? fmt(s.count) + " 条" : esc(s.state || "")}</span></div>`).join("") +
-    `<p class="drawer-hint">添加源：把 GitHub 仓库链接发给 Muse，整表收录后同步到面板；想装和备注不被冲掉。</p>`);
+    `<p class="drawer-hint">添加源：把 GitHub 仓库链接发给 Muse，整表收录后同步到面板；想装和备注不被冲掉。</p>` +
+    `<p class="drawer-hint">口径：已安装只统计顶层有 SKILL.md 的技能，嵌套子技能未计入；agent-skills-hub 只收官方公开索引（≥5 星），全量目录不授权转载、不抓取；子目录 skill 显示的是源仓库星数，标「源仓库 ★」。</p>`);
 }
 
 /* ---------- 事件 ---------- */

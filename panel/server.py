@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """技能集市面板服务端（代码版，随 skill 直接导入，不重新构建）。
 
-零第三方依赖：Python 标准库 http.server + sqlite3。
+零第三方依赖：Python 标准库 http.server + sqlite3。仅本地单独运行用；
+Muse Space 里用 panel/space-actions.ts（动作版，与本文件接口一一对应）。
 - 数据：scripts/inventory.py 输出的 catalog.json，分块异步入库（每块 ≤2000 条），
   已入库条目立刻可查；入库进度经 /api/panel 返回，前端顶部常驻显示。
 - 接口：/api/panel（计数+概览+入库进度）/api/items（服务端搜索/筛选/排序/分页，
@@ -196,13 +197,15 @@ class Handler(BaseHTTPRequestHandler):
 
     def serve_static(self, path):
         name = {"/": "index.html", "/index.html": "index.html",
-                "/styles.css": "styles.css", "/app.js": "app.js"}.get(path)
+                "/styles.css": "styles.css", "/app.js": "app.js",
+                "/space-transport.js": "space-transport.js"}.get(path)
         if not name:
             self.send_json({"error": "not found"}, 404)
             return
         f = HERE / name
         ctype = {"index.html": "text/html", "styles.css": "text/css",
-                 "app.js": "text/javascript"}[name]
+                 "app.js": "text/javascript",
+                 "space-transport.js": "text/javascript"}[name]
         body = f.read_bytes()
         self.send_response(200)
         self.send_header("Content-Type", ctype + "; charset=utf-8")
