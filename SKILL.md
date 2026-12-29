@@ -1,13 +1,15 @@
 ---
 name: muse-skill-market
-description: 技能集市（muse-skill-market）。用户说打开技能集市、做 skills 管理面板、skill 太多记不清、想看已安装和未安装的 skill、找新 skill、加 skill 源、判断哪些 skill 适合 Muse 使用、标记想装时使用。带线上原版面板源码（space/，React Space，21个动作），安装时逐字节复制不重新构建；渐进式：先秒级出面板和已装+缓存目录，五源并行拉取后台补全。盘点本机已安装技能，整表收录五个公开目录源（含 Composio 清单与 agent-skills-hub 公开索引），服务端分页缓存、异步入库进度、已安装星数解析与记忆来源回填，已装未装分开，中文分类、Muse 适配标记（适合/谨慎/不适合）、搜索筛选，生成手机电脑都能看的管理面板。只读盘点，不擅自安装任何 skill，安装前必须审计并经用户确认。创建空间时固定使用仓库根目录 icon.webp 作图标，不随机生成。
+description: 技能集市（muse-skill-market）。用户说打开技能集市、做 skills 管理面板、skill 太多记不清、想看已安装和未安装的 skill、找新 skill、加 skill 源、判断哪些 skill 适合 Muse 使用、标记想装时使用。带线上原版面板源码（space/，React Space，21个动作）；首次使用由大模型逐字节复制 space/ 源码并通过 Muse 平台构建 Space，需要时间、不是一键导入秒开；渐进式指面板建好打开后，已装与已入库目录先显示，五源后台异步入库补全。盘点本机已安装技能，整表收录五个公开目录源（含 Composio 清单与 agent-skills-hub 公开索引），服务端分页缓存、异步入库进度、已安装星数解析与记忆来源回填，已装未装分开，中文分类、Muse 适配标记（适合/谨慎/不适合）、搜索筛选，生成手机电脑都能看的管理面板。只读盘点，不擅自安装任何 skill，安装前必须审计并经用户确认。创建空间时固定使用仓库根目录 icon.webp 作图标，不随机生成。
 ---
 
 # 技能集市（muse-skill-market）
 
 装过的 skill 和全网能装的 skill 放在同一张面板上：装了什么、没装什么、哪些适合 Muse、哪些想装，一眼看清。
 
-**渐进式，不等全量：** 首次打开先出页面和部分目录（已装清单 + 本地缓存，秒级），五个目录源并行拉取在后台补全，哪个源回来哪个先上架。用户不用对着空白页等七万条拉完。
+**先说清安装实际怎么走：** 首次使用不是一键导入现成面板。Muse（大模型）要读取 `space/` 原版源码、逐字节复制（白名单三处除外），再通过 Muse 平台构建 Space，**这一步需要时间，通常几分钟，必须如实告诉用户在构建，不要承诺秒开**。
+
+**渐进式指的是面板建好、打开之后：** 已安装和已入库/缓存的目录先显示，五个目录源在后台异步入库，哪个源先入完哪个先上架，用户不用等七万条全部入完才能看。渐进式不省首次构建的时间。
 
 ## 铁律（先读这一段）
 
@@ -28,7 +30,7 @@ description: 技能集市（muse-skill-market）。用户说打开技能集市�
 | 🔎 搜索筛选 | 名字/用途/分类搜索，分类/来源/适配/星数筛选，全部/已安装/未安装/想装四页签 |
 | ⭐ 想装清单 | 未装的可标记想装、写备注，一键复制安装请求发给 Muse |
 | 🔄 持续更新 | 重新盘点 + 同步源，想装和备注不被冲掉 |
-| ⚡ 渐进式安装 | 先出页面+已装/缓存目录，五源并行拉取+缓存，后台逐源补全 |
+| ⚡ 渐进式入库 | 面板建好打开后，已装/已入库先显示，五源后台异步入库逐源补全（首次构建本身需要时间） |
 
 ## 默认源
 
@@ -44,9 +46,9 @@ description: 技能集市（muse-skill-market）。用户说打开技能集市�
 
 ## 工作流程
 
-### 1. 渐进式盘点 + 收录（先出页面，再补全）
+### 1. 盘点已安装（为面板种子和汇报准备）
 
-运行脚本（零第三方依赖，只用 Python 标准库）。默认就是渐进式，不要等它跑完才建面板：
+运行脚本（零第三方依赖，只用 Python 标准库）。脚本的渐进式输出只是 catalog 的生成方式，**不是面板构建**；面板在下一步由大模型复制 `space/` 源码构建：
 
 ```bash
 python3 scripts/inventory.py --json catalog.json --md catalog.md
@@ -54,21 +56,21 @@ python3 scripts/inventory.py --json catalog.json --md catalog.md
 
 脚本分两阶段，stdout 每行输出一个进度 JSON 事件（`phase` 字段）：
 
-- **第一阶段 `initial`（秒级，零网络）**：扫描已安装目录（默认 `/opt/muse/skills/` 与 `~/workspace/custom-skills/`，`--dir` 可加）+ 读取本地缓存里上次拉到的目录，立刻原子写出 `catalog.json` / `catalog.md`，`summary.complete=false`。**一看到这行事件就先用这份 catalog 建面板**，用户马上能看到页面、已装清单和缓存目录。
+- **第一阶段 `initial`（快速，零网络）**：扫描已安装目录（默认 `/opt/muse/skills/` 与 `~/workspace/custom-skills/`，`--dir` 可加）+ 读取本地缓存里上次拉到的目录，立刻原子写出 `catalog.json` / `catalog.md`，`summary.complete=false`。这份 catalog 用于生成面板种子（seed）和汇报数字，不等于面板已经建好。
 - **第二阶段 `source_progress` + `source_done` × N**：五个目录源**并行**拉取（线程池 + gzip 压缩 + ETag 条件请求，没变只回 304）。拉取中逐源报下载百分比（`source_progress`：源名/percent/已下载字节），哪个源先回来就先合并哪个、重写 catalog 并报 `source_done`（该源条数 count + 总进度 progress_percent）；面板显示总进度条和每源进度条（哪个源拉完多少条一眼可见），按增量把新条目贴进去，不重置搜索、滚动和想装标记。
 - **收尾 `complete`**：全部源回来，`summary.complete=true`，面板撤掉「同步中」提示，报最终四数。
 
 缓存与加速：
 
 - 每源一份缓存，默认 `~/.cache/muse-skill-market/<源id>.json`（`--cache-dir` 可改）。24 小时内新鲜缓存直接用、不发请求（`--ttl-hours` 可改）；过期缓存先展示旧数据再后台刷新，面板标「缓存 · 同步中」。
-- `--fast`：只跑第一阶段（已装+缓存），零网络秒级返回，适合先出页面、后台另起全量。
+- `--fast`：只跑第一阶段（已装+缓存），零网络快速返回。
 - `--refresh`：忽略缓存新鲜度，强制并行刷新全部源（仍走 ETag，没变不下载正文）。
 - `--no-fetch`：只盘点已安装。
 - 合并去重：已安装标「已安装」，目录里有但没装标「未安装」；每条打 Muse 适配标记并附判定依据，分类映射成中文。拉取失败的源在 `summary.sources` 标明 `state=failed` 和 error，并保留其缓存旧数据，不静默丢弃、不拿失败当空目录。
 
-### 2. 导入线上原版源码（逐字节复制，不重新构建）
+### 2. 首次构建面板（大模型逐字节复制源码构建，需要时间）
 
-`space/` 就是线上技能集市面板的原版源码（React 客户端 + Space 服务端动作 + Drizzle 迁移），不是按规格重写的仿版。用户说「打开技能集市 / 做 skills 管理面板」时，**把 `space/` 整个目录逐字节复制成 Muse 空间（Space）**，图标固定使用仓库根目录 `icon.webp`（橙色购物袋装星星与技能卡片，`space/icon.webp` 同一份），禁止随机生成或更换图标，禁止按规格重新生成 UI、禁止改颜色/圆角/文案/动作——重新构建就是慢和丑、和原版不一样的来源。
+`space/` 就是线上技能集市面板的原版源码（React 客户端 + Space 服务端动作 + Drizzle 迁移），不是按规格重写的仿版。用户说「打开技能集市 / 做 skills 管理面板」且面板还没建时，实际流程是：**Muse（大模型）读取 `space/` 整个目录、逐字节复制，再通过 Muse 平台构建成空间（Space）**。这不是一键导入现成面板，构建需要时间（通常几分钟，以实际为准）；开始时就如实告诉用户正在构建、要等一会儿，不要说秒开、不要把渐进式入库说成能省掉构建。图标固定使用仓库根目录 `icon.webp`（橙色购物袋装星星与技能卡片，`space/icon.webp` 同一份），禁止随机生成或更换图标，禁止按规格重新生成 UI、禁止改颜色/圆角/文案/动作——按规格重写就是和原版不一样的来源。
 
 只许三处与原版不同（白名单，其余哈希必须一致，见 `space/CHECKSUMS.sha256`）：
 
@@ -76,7 +78,7 @@ python3 scripts/inventory.py --json catalog.json --md catalog.md
 2. `space/server/src/actions.ts` 的 `MEMORY_SOURCES`：仓库里是空映射。只许从安装者本人的记忆/安装记录回填有证据的来源，无证据留空不猜。
 3. `space/space.json` 的 `slug` 与 `package.json` 的 `name`：可按新空间调整；`@hatch/space-sdk` 的 `file:/opt/...` 依赖由 Muse 平台提供。
 
-复制后先校验哈希（`cd space && sha256sum -c CHECKSUMS.sha256`，白名单三处除外并逐项声明），再构建。首屏先出已装清单，默认五源后台异步入库、顶部显示进度，先入完先上架，不等全量。
+复制后先校验哈希（`cd space && sha256sum -c CHECKSUMS.sha256`，白名单三处除外并逐项声明），再构建，并把构建进度如实报给用户。**面板建好、打开之后才进入渐进式入库**：首屏先显示已装清单和已入库/缓存目录，默认五源后台异步入库、顶部显示进度，先入完先上架，不等七万条全部入完。之后再打开已建好的面板，不重复首次构建。
 
 ### 3. 想装与安装
 
@@ -111,6 +113,7 @@ python3 scripts/inventory.py --json catalog.json --md catalog.md
 构建完逐项自检，汇报逐项写 ✅/❌，有 ❌ 修完再交付：
 
 - [ ] `space/` 逐字节复制，`sha256sum -c CHECKSUMS.sha256` 通过（白名单三处逐项声明：seed.ts 本人盘点、MEMORY_SOURCES 本人回填、slug/package name）
+- [ ] 已如实告知：首次构建需要时间、不是一键导入秒开；渐进式只指面板打开后源异步入库先显示
 - [ ] 服务端动作共 21 个：getPanel、queryItems、getFilterCounts、suggestItems、ensureServerIndex、seedInitial、ensureSources、ensureBigSources、ensureMemorySources、addSource、syncSource、removeSource、setMark、refreshInventory、saveInventory、translateVisible、fetchStarsVisible、fetchInstalledStars、setInstalledSource、translateBacklog、refreshAll
 - [ ] 图标是固定 `icon.webp`（橙色购物袋装星星与技能卡片），未随机生成
 - [ ] 概览三行原文案只换数字，口径标注只在源管理里，手机首屏不撑长
