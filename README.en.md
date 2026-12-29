@@ -6,17 +6,17 @@ Installed a hundred Skills in Muse and want to see what else is out there? This 
 
 **Ships with the original production source; on install, the model copies it byte for byte and builds it**: `space/` is the original source of the live Skill Market panel (React client + 23 Space server actions + database migrations), with a checksum manifest. Installing is not a one-click import of a ready-made panel: on first use, Muse (the model) reads the `space/` source, copies it byte for byte (except for three whitelisted items — see SKILL.md), and builds it into a Space through the Muse platform. **This takes time — usually a few minutes, depending on the actual build — it is not instant.** The upside is that every user gets exactly the same panel as the original; the only differences are each user's own installed list and catalog numbers.
 
-**The panel is delivered first; the ten default sources ingest in the background**: once the Space is built it is delivered and usable right away — you do not wait for all ~70,000 entries. The ten default sources **fetch in parallel, store one at a time, and go live as each finishes** (`ensureDefaultSources`, triggered by the system after build delivery, or automatically once on panel open if it has not started yet), with "X/10 sources live" plus per-source fetching/storing state at the top, so you can browse what is already live. Failed sources are labeled and can be retried with Sync in source management; a default source you removed is never re-added automatically — use the "Restore default sources" button in source management.
+**The panel is delivered first; only three sources auto-ingest on first entry**: once the Space is built it is delivered and usable right away. Of the eleven default sources, only three auto-ingest the first time — the local X热门Skill list (82 entries, embedded, no network needed), awesome-muse-skills, and awesome-claude-video-skills — **fetching in parallel, storing one at a time, and going live as each finishes** (`ensureDefaultSources`, triggered by the system after build delivery, or automatically once on panel open if it has not started yet), with ingestion progress plus per-source fetching/storing state at the top. The other eight default sources are only listed in source management and ingest when you tap Sync there (after a manual sync, the daily refresh includes them). First entry is much faster this way — no waiting for all ~70,000 entries. Failed sources are labeled and can be retried with Sync in source management; a default source you removed is never re-added automatically — use the "Restore default sources" button in source management.
 
 ## What it does
 
 - 📦 **Installed inventory**: read-only scan of system and custom skill directories, parsing every SKILL.md, with installed and not-installed kept separate
-- 🌐 **Ten-source catalog**: full-table ingestion of ten public catalog sources (the original five plus five quality sources: anthropics/skills, github/awesome-copilot, anthropics/knowledge-work-plugins, hesreallyhim/awesome-claude-code, VoltAgent/awesome-agent-skills; cross-source duplicates merged by name/link) (including the Composio list and the agent-skills-hub public index), ~70,000 entries, server-side pagination so it stays fast; paste a GitHub link to add a new source
+- 🌐 **Eleven-source catalog**: eleven default sources (the local X热门Skill list, 82 entries, plus ten public catalog sources: the original five plus five quality sources — anthropics/skills, github/awesome-copilot, anthropics/knowledge-work-plugins, hesreallyhim/awesome-claude-code, VoltAgent/awesome-agent-skills; cross-source duplicates merged by name/link; including the Composio list and the agent-skills-hub public index), ~70,000 entries once all are synced, server-side pagination so it stays fast; only three sources auto-ingest on first entry, the other eight sync manually in source management; paste a GitHub link to add a new source
 - 🚦 **Muse fit badges**: Good fit (green) / Caution (yellow) / Not a fit (red), screened by whether it has documentation, whether it can run in the cloud, whether its license allows commercial use, and its safety rating — open a card to see the reasoning
 - 🔎 **Search and filters**: search by name/purpose/category with suggestions; filter by category/source/fit/stars; four tabs — All / Installed / Not installed / Want to install; categories and badges are in Chinese
 - ⭐ **Want-to-install list**: mark not-installed skills as "want", add notes, and copy an install request to send to Muse in one click; for installed skills, copy a usage example
 - 🔄 **Stays up to date**: re-inventory + source sync without wiping your want list or notes; incremental updates stay smooth
-- ⚡ **Background progressive ingestion**: the panel is delivered and usable first; the ten sources fetch in parallel, store serially, and go live as each finishes, with X/10 progress at the top — no waiting for all ~70,000 entries
+- ⚡ **Background progressive ingestion**: the panel is delivered and usable first; only three sources auto-ingest on first entry (local X热门Skill, awesome-muse-skills, awesome-claude-video-skills), fetching in parallel, storing serially, and going live as each finishes, with progress at the top; the other eight sync manually — no waiting for all ~70,000 entries
 
 ## Install, build, and ingestion (how it actually works)
 
@@ -28,27 +28,28 @@ First use: "打开技能集市" (Open the Skill Market)
        Muse platform → only then can the panel be opened.
        This is not a one-click import of a ready-made panel, and not instant;
        please wait for the build to finish.
-  └─ Step 2: Panel delivered first, ten default sources ingest in the
-       background (ensureDefaultSources)
-       Sources fetch in parallel, store one at a time, and go live as
-       each finishes, filling in ~70,000 entries progressively.
-       The panel is usable immediately, with X/10 live plus per-source
-       fetching/storing progress at the top; search, scroll position,
-       and want marks are not reset. Failed sources are labeled and
-       can be retried with Sync in source management.
-  └─ Done: once all ten sources are live the ingestion progress clears
-       and final installed / catalog / not-installed / fit-distribution
-       numbers are reported
+  └─ Step 2: Panel delivered first; only three sources auto-ingest
+       in the background (ensureDefaultSources): the local X热门Skill
+       list, awesome-muse-skills, and awesome-claude-video-skills.
+       They fetch in parallel, store one at a time, and go live as
+       each finishes. The other eight default sources are only listed
+       in source management and ingest on manual Sync.
+       The panel is usable immediately, with ingestion progress plus
+       per-source fetching/storing state at the top; search, scroll
+       position, and want marks are not reset. Failed sources are
+       labeled and can be retried with Sync in source management.
+  └─ Done: once the three auto sources are live the ingestion
+       progress clears; sync the other eight manually when wanted
 ```
 
-Opening the already-built panel afterwards does not repeat the first build or first ingestion; it directly shows the ~70,000 ingested entries. Only routine syncs / stale-source refreshes update in the background.
+Opening the already-built panel afterwards does not repeat the first build or first ingestion; it directly shows the ingested entries. Only routine syncs / stale-source refreshes update in the background (a default source never manually synced is not auto-ingested by the daily refresh).
 
 - One cache per source, by default in `~/.cache/muse-skill-market/`; a cache fresher than 24 hours is used directly with no requests; when stale, old data is shown first and refreshed in the background.
 - If a source fails to fetch, its cached old data is kept and the failure is labeled — the catalog is never misreported as empty.
 
 ## What the panel looks like
 
-Once installed, say "打开技能集市" (Open the Skill Market): the first time, the panel is built (this takes time), delivered usable first, and the ten default sources fill in ~70,000 entries in the background, on both phone and desktop:
+Once installed, say "打开技能集市" (Open the Skill Market): the first time, the panel is built (this takes time), delivered usable first, and only three sources auto-ingest while the other eight sync manually in source management, on both phone and desktop:
 
 ![Skill Market panel screenshot (desktop)](assets/screenshot.png)
 
@@ -66,20 +67,26 @@ Once installed, say "打开技能集市" (Open the Skill Market): the first time
 
 | Source | How it is ingested |
 |---|---|
-| [zhuyansen/awesome-claude-video-skills](https://github.com/zhuyansen/awesome-claude-video-skills) | Full-table parse of the Chinese README, with stars and safety ratings |
-| [aicodedecode/awesome-muse-skills](https://github.com/aicodedecode/awesome-muse-skills) | Full-table ingestion by parsing `catalog.csv` |
-| [sickn33/agentic-awesome-skills](https://github.com/sickn33/agentic-awesome-skills) | Full-table ingestion by parsing `skills_index.json`, with risk ratings |
-| [ComposioHQ/awesome-claude-skills](https://github.com/ComposioHQ/awesome-claude-skills) | Parsed from the README list |
-| [zhuyansen/agent-skills-hub](https://github.com/zhuyansen/agent-skills-hub) | Official public index, ≥5 stars, ~61,800 entries (the full catalog is not licensed for redistribution and is not scraped) |
+| X热门Skill (local default source) | Embedded list of 82 entries (references/x-hot-skills), no network needed, **auto-ingests on first entry** |
+| [zhuyansen/awesome-claude-video-skills](https://github.com/zhuyansen/awesome-claude-video-skills) | Full-table parse of the Chinese README, with stars and safety ratings, **auto-ingests on first entry** |
+| [aicodedecode/awesome-muse-skills](https://github.com/aicodedecode/awesome-muse-skills) | Full-table ingestion by parsing `catalog.csv`, **auto-ingests on first entry** |
+| [sickn33/agentic-awesome-skills](https://github.com/sickn33/agentic-awesome-skills) | Full-table ingestion by parsing `skills_index.json`, with risk ratings, manual Sync |
+| [ComposioHQ/awesome-claude-skills](https://github.com/ComposioHQ/awesome-claude-skills) | Parsed from the README list, manual Sync |
+| [zhuyansen/agent-skills-hub](https://github.com/zhuyansen/agent-skills-hub) | Official public index, ≥5 stars, ~61,800 entries (the full catalog is not licensed for redistribution and is not scraped), manual Sync |
+| [anthropics/skills](https://github.com/anthropics/skills) | Anthropic official skills, manual Sync |
+| [hesreallyhim/awesome-claude-code](https://github.com/hesreallyhim/awesome-claude-code) | Curated directory, Skills section only, manual Sync |
+| [github/awesome-copilot](https://github.com/github/awesome-copilot) | GitHub official skill catalog, manual Sync |
+| [anthropics/knowledge-work-plugins](https://github.com/anthropics/knowledge-work-plugins) | Anthropic knowledge-work skills, manual Sync |
+| [VoltAgent/awesome-agent-skills](https://github.com/VoltAgent/awesome-agent-skills) | Curated by publishing team, manual Sync |
 
 Adding a new source: paste a GitHub repository link in the panel's source manager. List repositories with `catalog.csv` or `skills_index.json` are ingested as a full table, ordinary list repositories are parsed from their README, and a single-skill repository contributes itself.
 
-## Ten sources and the large catalog (server-side pagination)
+## Eleven sources and the large catalog (server-side pagination)
 
-The ten default sources: awesome-claude-video-skills, awesome-muse-skills, agentic-awesome-skills, ComposioHQ/awesome-claude-skills, and the zhuyansen/agent-skills-hub public index, plus five quality sources — anthropics/skills, github/awesome-copilot, anthropics/knowledge-work-plugins, hesreallyhim/awesome-claude-code (Skills section only), and VoltAgent/awesome-agent-skills; cross-source duplicates are merged by name/link and details show multiple sources. There is also a local list, references/x-hot-skills.md / .json (82 deduplicated X-popular skills, not individually install-tested; audit before installing). With a catalog at the ~70k scale, **all queries run on the server**: search/filter/sort/pagination happen in server-side SQL and the frontend only fetches the current page (60 entries); category/fit/tab counts are pre-aggregated and cached on the server; source data, Chinese translations, and star counts are cached server-side and refreshed in the background when stale. However large the sources grow, the frontend load stays the same.
+The eleven default sources: the local X热门Skill list (82 entries; references/x-hot-skills.md / .json embedded into the panel as server/src/x-hot-skills.ts, not individually install-tested; audit before installing), awesome-claude-video-skills, awesome-muse-skills, agentic-awesome-skills, ComposioHQ/awesome-claude-skills, and the zhuyansen/agent-skills-hub public index, plus five quality sources — anthropics/skills, github/awesome-copilot, anthropics/knowledge-work-plugins, hesreallyhim/awesome-claude-code (Skills section only), and VoltAgent/awesome-agent-skills. Only the local X热门Skill list, awesome-muse-skills, and awesome-claude-video-skills auto-ingest on first entry; the other eight are only listed in source management and ingest on manual Sync. Cross-source duplicates are merged by name/link and details show multiple sources. With a catalog at the ~70k scale once all are synced, **all queries run on the server**: search/filter/sort/pagination happen in server-side SQL and the frontend only fetches the current page (60 entries); category/fit/tab counts are pre-aggregated and cached on the server; source data, Chinese translations, and star counts are cached server-side and refreshed in the background when stale. However large the sources grow, the frontend load stays the same.
 
 - **agent-skills-hub only includes the official public index (≥5 stars, ~61,800 entries)**, with stars/category/safety ratings/Chinese search terms; its full catalog (~267,000 entries) lives in the site's database, and its NOTICE states it is not licensed for redistribution, so this project does not scrape the full catalog. The source is labeled "公开索引 · ≥5星" (public index · ≥5 stars).
-- **Background ingestion shows progress**: on first build, the ten default sources fetch in parallel, store serially, and go live as each finishes while the panel is already usable; the top shows X/10 live, failures, and the sources currently being processed (fetching/storing, ingested/total), and source management shows each source's state. Adding/removing/syncing sources is disabled during this bootstrap to avoid write conflicts; the panel uses a read-only fast path (cached counts + live totals) so it is not blocked, and load failures retry automatically with a hint that ingestion may be in progress. Adding/syncing a source is likewise chunked with progress.
+- **Background ingestion shows progress**: on first entry, only the three auto sources fetch in parallel, store serially, and go live as each finishes while the panel is already usable; the top shows ingestion progress, failures, and the sources currently being processed (fetching/storing, ingested/total), and source management shows each source's state (not-yet-ingested default sources are marked as awaiting manual Sync). Adding/removing/syncing sources is disabled during this bootstrap to avoid write conflicts; the panel uses a read-only fast path (cached counts + live totals) so it is not blocked, and load failures retry automatically with a hint that ingestion may be in progress. Adding/syncing a source is likewise chunked with progress.
 - **Filter counts follow your current selections**: every option count in the category/source/fit drawers is recomputed against the current tab, search term, and the other two selected filters — the number shown is exactly what you get when you tap it; options with 0 entries are hidden, and the category total only counts categories that still have entries after filtering.
 
 ## Installed-skill stars and source backfill
@@ -115,7 +122,7 @@ npx skills add shangyifei/muse-skill-market
 
 Say to Muse:
 
-- "打开技能集市" (Open the Skill Market) — the first time, the model copies the source and builds the panel (takes time), delivers it usable first, and the ten default sources fill in ~70,000 entries in the background
+- "打开技能集市" (Open the Skill Market) — the first time, the model copies the source and builds the panel (takes time), delivers it usable first, and only three sources auto-ingest while the other eight sync manually
 - "看看有什么 skill 能装" (See what skills I can install) — recommendations by fit badge and purpose
 - "把这个源加上：<GitHub 链接>" (Add this source: <GitHub link>) — add a new source with full-table ingestion
 - "刷新面板" (Refresh the panel) — re-inventory + sync sources and compare what changed
@@ -145,14 +152,14 @@ muse-skill-market/
 │   └── screenshot-mobile.png   # Panel screenshot, mobile (original live panel, sanitized)
 ├── space/                      # Original production source: on install the model copies it byte for byte and builds the Space (first build takes time)
 │   ├── client/                 # React frontend (App.tsx / theme.css)
-│   ├── server/src/             # Space server actions (22) + empty seed seed.ts
+│   ├── server/src/             # Space server actions (23) + empty seed seed.ts
 │   ├── drizzle/                # Database migrations 0001-0010
 │   ├── CHECKSUMS.sha256        # Byte-for-byte checksum manifest
 │   └── README.md               # Import notes
 ├── scripts/
 │   └── inventory.py            # Inventory script: installed + cache first, five sources complete the catalog in parallel, zero dependencies
 └── references/
-    ├── sources.json            # Five default sources for the inventory script (panel defaults to ten, see above)
+    ├── sources.json            # Five default sources for the inventory script (panel has eleven default sources, see above)
     ├── x-hot-skills.md         # Local list of X-popular skills (82 entries, link list)
     ├── x-hot-skills.json       # Same list, structured
     ├── category-zh.json        # Chinese category mapping

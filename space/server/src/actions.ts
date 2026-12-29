@@ -18,17 +18,24 @@ import {
   setMeta,
   suggestItems,
 } from "./catalog-index";
+import { X_HOT_ITEMS, X_HOT_SOURCE } from "./x-hot-skills";
 
 const DEFAULT_SOURCE_URL = "https://github.com/zhuyansen/awesome-claude-video-skills";
 const DEFAULT_SOURCE_NAME = "awesome-claude-video-skills（视频 skill 目录）";
 
 // Sources the user asked to add on 2026-12-29, on top of the original
 // default. ensureSources adds whichever are missing, exactly once.
+// auto: imported automatically on first panel entry. Since
+// 2026-12-30 only three default sources auto-import — the local
+// X热门Skill list, awesome-muse-skills and
+// awesome-claude-video-skills; every other default source is only
+// listed in 源管理 and imports when the user taps 同步 there.
 const EXTRA_SOURCES = [
   {
     url: "https://github.com/aicodedecode/awesome-muse-skills",
     ownerRepo: "aicodedecode/awesome-muse-skills",
     name: "awesome-muse-skills（Muse skill 目录）",
+    auto: true,
   },
   {
     url: "https://github.com/sickn33/agentic-awesome-skills",
@@ -93,17 +100,30 @@ const QUALITY_SOURCES = [
   },
 ];
 
-// The ten default sources, grouped by the one-time flag that records
+// The eleven default sources, grouped by the one-time flag that records
 // "this group was already offered to the panel" — a group whose flag
 // is set is never re-added, so a source the user removed stays
-// removed. ensureDefaultSources imports whichever of these are
-// missing/empty in the background (parallel fetch, serial store,
-// progressive shelf) instead of the old serial ensure* chain that
-// kept a fresh panel waiting ~4 minutes for all ten.
+// removed. ensureDefaultSources auto-imports only the three `auto`
+// sources (local X热门Skill, awesome-muse-skills,
+// awesome-claude-video-skills) in the background; the other eight
+// are inserted as listed-but-not-imported rows for manual 同步 in
+// 源管理 (user decision 2026-12-30: first entry should be fast).
+// Sources already imported on an established panel keep their data —
+// this only changes what a fresh panel pulls in unprompted.
 const DEFAULT_SOURCE_GROUPS: {
   flag: string;
   onlyWhenEmpty?: boolean;
-  sources: { url: string; ownerRepo: string; name: string }[];
+  // local: the catalog is embedded in the panel (x-hot-skills.ts),
+  // not fetched from GitHub; sync re-stores the embedded list.
+  // auto: import on first entry; without it the source is only
+  // listed and waits for a manual 同步.
+  sources: {
+    url: string;
+    ownerRepo: string;
+    name: string;
+    local?: boolean;
+    auto?: boolean;
+  }[];
 }[] = [
   {
     flag: "default_source_added",
@@ -115,15 +135,34 @@ const DEFAULT_SOURCE_GROUPS: {
         url: DEFAULT_SOURCE_URL,
         ownerRepo: "zhuyansen/awesome-claude-video-skills",
         name: DEFAULT_SOURCE_NAME,
+        auto: true,
       },
     ],
   },
   { flag: "extra_sources_added", sources: EXTRA_SOURCES },
   { flag: "big_sources_added", sources: BIG_SOURCES },
   { flag: "quality_sources_added", sources: QUALITY_SOURCES },
+  // Local default source the user asked for on 2026-12-30 （接）:
+  // X-hot skills the GitHub list sources miss, curated into
+  // references/x-hot-skills.json and embedded as x-hot-skills.ts.
+  // Same one-time-flag semantics: removed stays removed, 恢复默认源
+  // (force) re-adds it.
+  {
+    flag: "x_hot_source_added",
+    sources: [{ ...X_HOT_SOURCE, local: true, auto: true }],
+  },
 ];
 
 const ALL_DEFAULT_SOURCES = DEFAULT_SOURCE_GROUPS.flatMap((g) => g.sources);
+const AUTO_DEFAULT_URLS = new Set(
+  ALL_DEFAULT_SOURCES.filter((s) => s.auto).map((s) => s.url),
+);
+// Default sources that never import unprompted: bootstrap only lists
+// them, and the daily refresh skips them until a manual 同步 has
+// imported them once (after that they refresh like any other source).
+const OPTIONAL_DEFAULT_URLS = new Set(
+  ALL_DEFAULT_SOURCES.filter((s) => !s.auto).map((s) => s.url),
+);
 
 // Installed custom skills whose source repo GitHub same-name search
 // cannot determine, but whose provenance the installing user's own
@@ -366,11 +405,12 @@ async function clearSyncProgress(ctx: Ctx) {
   await setMeta(ctx, "sync_progress", "");
 }
 
-// Background bootstrap of the ten default sources: all missing/empty
+// Background bootstrap of the default sources: the three auto
 // sources fetch in parallel and store one at a time as each fetch
-// lands （先入完的先上架）, while the panel is already usable. Progress
-// lives in panel_meta like sync_progress, but per source, so the
-// panel can show 已上架 X/10 plus what is still 拉取中/入库中.
+// lands （先入完的先上架）, the other eight are only listed for
+// manual 同步， while the panel is already usable. Progress lives in
+// panel_meta like sync_progress, but per auto source, so the panel
+// can show 已上架 X/3 plus what is still 拉取中/入库中.
 type BootstrapSourceState = {
   ownerRepo: string;
   state: "waiting" | "fetching" | "storing" | "done" | "failed";
@@ -1193,6 +1233,43 @@ async function fetchHubCatalog(
   return out;
 }
 
+type FetchedCatalog = {
+  kind: "list" | "single";
+  name: string;
+  entries: CatalogDraft[];
+  sourceStars: number;
+};
+
+// The local X热门Skill source: no fetch, the curated list is
+// embedded (x-hot-skills.ts). Entries are standalone repos with a
+// Chinese description and no snapshot stars — the on-view lookup
+// fills each repo's own stars. A caution about permissions /
+// account risk becomes the CAUTION safety badge; softer cautions
+// （目录类 / 工具类 / 许可待核…) stay in the description text.
+function localXHotCatalog(): FetchedCatalog {
+  return {
+    kind: "list",
+    name: X_HOT_SOURCE.name,
+    sourceStars: 0,
+    entries: X_HOT_ITEMS.map((item) => ({
+      fullName: item.repo,
+      repoName: item.name,
+      url: `https://github.com/${item.repo}`,
+      starsText: "",
+      starsNum: 0,
+      description: item.caution
+        ? `${item.descriptionZh}（注意：${item.caution}）`
+        : item.descriptionZh,
+      category: item.category,
+      safety: /高权限|账号|条款|审计|cookie|登录/i.test(item.caution)
+        ? "CAUTION"
+        : "",
+      safetyUrl: "",
+      searchExtra: `X热门 ${item.signal} ${item.caution} ${item.repo.split("/")[1] ?? ""}`,
+    })),
+  };
+}
+
 async function fetchSourceCatalog(
   owner: string,
   repo: string,
@@ -1482,8 +1559,9 @@ async function syncSourceById(
     .from(schema.sources)
     .where(eq(schema.sources.id, sourceId));
   if (!source) return { ok: false, count: 0, error: "源不存在。" };
-  const parsed = parseGithubUrl(source.url);
-  if (!parsed) return { ok: false, count: 0, error: "源链接无法解析。" };
+  const isLocal = source.url === X_HOT_SOURCE.url;
+  const parsed = isLocal ? null : parseGithubUrl(source.url);
+  if (!isLocal && !parsed) return { ok: false, count: 0, error: "源链接无法解析。" };
   // One catalog sync at a time: a 61k-entry import and another sync
   // interleaving delete/insert chunks (and progress writes) would
   // corrupt each other's progress and claims recompute. The
@@ -1506,8 +1584,11 @@ async function syncSourceById(
   }
   const onProgress = syncProgressWriter(ctx, source.ownerRepo);
   try {
-    await onProgress("拉取目录", 0, 0);
-    const fetched = await fetchSourceCatalog(parsed.owner, parsed.repo, onProgress);
+    await onProgress(isLocal ? "读取本地清单" : "拉取目录", 0, 0);
+    const fetched =
+      isLocal || !parsed
+        ? localXHotCatalog()
+        : await fetchSourceCatalog(parsed.owner, parsed.repo, onProgress);
     const count = await storeFetchedCatalog(ctx, source, fetched, onProgress);
     await clearSyncProgress(ctx);
     return { ok: true, count, error: null };
@@ -1558,16 +1639,20 @@ async function seedInstalledIfEmpty(ctx: Ctx): Promise<boolean> {
 // Background import of the default sources (see DEFAULT_SOURCE_GROUPS).
 // The panel is delivered first; this runs post-submit (and again from
 // the panel itself if it opens before the post-submit run lands, or
-// after a killed run). Every missing/empty default source fetches in
-// parallel — hub's 54MB index and VoltAgent's official-link
-// resolution no longer queue behind the small sources — and each
-// finished fetch stores immediately through a serial queue, so
-// sources hit the shelf one by one （先入完的先上架） with dedup/claims
-// already applied. Group flags are set once every source in the
-// group has been attempted: a failed source stays as a row with its
-// sync error for manual 同步 retry, and a source the user later
-// removes is never re-added (force=true is the owner's explicit
-// 恢复缺失的默认源， which re-adds missing ones).
+// after a killed run). Only the three `auto` sources import here
+// （本地 X热门Skill + awesome-muse-skills +
+// awesome-claude-video-skills), fetching in parallel and storing
+// through a serial queue so each hits the shelf as it lands
+// （先入完的先上架） with dedup/claims already applied. The other
+// default sources are only listed as rows in 源管理 — importing
+// them is the user's manual 同步. Group flags are set once every
+// source in the group has been offered: a failed auto source stays
+// as a row with its sync error for manual 同步 retry, and a source
+// the user later removes is never re-added (force=true is the
+// owner's explicit 恢复缺失的默认源， which re-adds missing rows and
+// re-imports the auto ones; optional ones come back listed-only).
+// `listed` in the result counts optional default sources sitting in
+// 源管理 not yet imported, so the panel can say so.
 async function runDefaultSourcesBootstrap(
   ctx: Ctx,
   force: boolean,
@@ -1577,6 +1662,7 @@ async function runDefaultSourcesBootstrap(
   total: number;
   done: number;
   failed: number;
+  listed: number;
   catalog: number;
   errors: string[];
 }> {
@@ -1594,6 +1680,7 @@ async function runDefaultSourcesBootstrap(
       total: 0,
       done: 0,
       failed: 0,
+      listed: 0,
       catalog: await catalogCount(),
       errors: [],
     };
@@ -1608,6 +1695,7 @@ async function runDefaultSourcesBootstrap(
       total: 0,
       done: 0,
       failed: 0,
+      listed: 0,
       catalog: await catalogCount(),
       errors: [],
     };
@@ -1627,7 +1715,9 @@ async function runDefaultSourcesBootstrap(
   type PlanItem = {
     def: (typeof ALL_DEFAULT_SOURCES)[number];
     existing: (typeof sourceRows)[number] | null;
-    action: "done" | "sync" | "add" | "skip";
+    // sync/add: auto source importing now. list: optional source —
+    // row inserted if missing, catalog left for manual 同步.
+    action: "done" | "sync" | "add" | "list" | "skip";
   };
   const plan: PlanItem[] = [];
   const attemptedFlags: string[] = [];
@@ -1648,7 +1738,8 @@ async function runDefaultSourcesBootstrap(
         plan.push({
           def,
           existing,
-          action: existing.entryCount === 0 ? "sync" : "done",
+          action:
+            existing.entryCount > 0 ? "done" : def.auto ? "sync" : "list",
         });
       } else if (
         group.onlyWhenEmpty &&
@@ -1659,25 +1750,40 @@ async function runDefaultSourcesBootstrap(
         // the original default was removed, not pending.
         plan.push({ def, existing: null, action: "skip" });
       } else {
-        plan.push({ def, existing: null, action: "add" });
+        plan.push({
+          def,
+          existing: null,
+          action: def.auto ? "add" : "list",
+        });
       }
     }
   }
   const pending = plan.filter((p) => p.action === "sync" || p.action === "add");
+  const toList = plan.filter((p) => p.action === "list" && !p.existing);
   const needSeed = installedRows.length === 0;
   const needMemory = meta["memory_sources_seeded"] !== "1";
-  // Progress counts every default source on the shelf or heading
-  // there （已上架 8/10 while two import), not just this run's batch;
-  // only a removed-and-not-restoring source is excluded.
-  const visible = plan.filter((p) => p.action !== "skip" || p.existing !== null);
+  // Progress counts only the auto sources on the shelf or heading
+  // there （已上架 2/3 while one imports); optional sources are not
+  // importing, so they never enter the progress banner. A
+  // removed-and-not-restoring auto source is excluded too.
+  const visible = plan.filter(
+    (p) => p.def.auto && (p.action !== "skip" || p.existing !== null),
+  );
   const isDone = (p: PlanItem) =>
     p.action === "done" || (p.action === "skip" && p.existing !== null);
   const doneCount = () => visible.filter(isDone).length;
+  // Optional default sources present as rows but not yet imported
+  // (entryCount snapshot from plan time; rows inserted below start
+  // at 0, which is exactly the not-imported state).
+  const listedCount = () =>
+    plan.filter((p) => !p.def.auto && p.existing && p.existing.entryCount === 0)
+      .length;
 
-  if (!pending.length && !needSeed && !needMemory) {
-    // Everything already on the shelf (the usual post-submit run on
-    // an established panel): just record that the groups were
-    // offered, no progress banner, no fetches.
+  if (!pending.length && !toList.length && !needSeed && !needMemory) {
+    // Everything already offered (the usual post-submit run on an
+    // established panel): just record that the groups were offered,
+    // no progress banner, no fetches. Already-imported optional
+    // sources keep their data; never-imported ones stay listed.
     for (const flag of attemptedFlags) await setMeta(ctx, flag, "1");
     return {
       ok: true,
@@ -1685,6 +1791,7 @@ async function runDefaultSourcesBootstrap(
       total: visible.length,
       done: doneCount(),
       failed: 0,
+      listed: listedCount(),
       catalog: await catalogCount(),
       errors: [],
     };
@@ -1722,6 +1829,7 @@ async function runDefaultSourcesBootstrap(
       total: visible.length,
       done: doneCount(),
       failed: 0,
+      listed: 0,
       catalog: await catalogCount(),
       errors: [],
     };
@@ -1738,11 +1846,12 @@ async function runDefaultSourcesBootstrap(
   const errors: string[] = [];
   try {
     await seedInstalledIfEmpty(ctx);
-    // Source rows up front: 源管理 lists all ten immediately, each
-    // showing its own 拉取中/入库中 state, instead of sources popping
-    // in one by one as their turn comes.
-    for (const item of pending) {
-      if (item.action !== "add") continue;
+    // Source rows up front: 源管理 lists all eleven immediately —
+    // auto ones showing 拉取中/入库中， optional ones as 未入库
+    // awaiting a manual 同步 — instead of sources popping in one by
+    // one as their turn comes.
+    for (const item of [...pending, ...toList]) {
+      if (item.existing) continue;
       const inserted = await db
         .insert(schema.sources)
         .values({
@@ -1763,19 +1872,18 @@ async function runDefaultSourcesBootstrap(
     }
     await writeProgress(true);
 
-    // Parallel fetch, serial store: fetching is network-bound (hub
-    // index download, VoltAgent link resolution, README pulls), so
-    // all pending sources fetch at once; storing is DB-bound and
-    // recomputes claims/dedup, so stores queue one at a time in
-    // fetch-completion order.
+    // Parallel fetch, serial store: the pending auto sources fetch
+    // at once (two README/catalog pulls plus the embedded local
+    // list); storing is DB-bound and recomputes claims/dedup, so
+    // stores queue one at a time in fetch-completion order.
     let storeChain: Promise<void> = Promise.resolve();
     const tasks = pending.map((item) =>
       (async () => {
         const state = stateByRepo.get(item.def.ownerRepo);
         const source = item.existing;
         if (!state || !source) return;
-        const parsed = parseGithubUrl(item.def.url);
-        if (!parsed) {
+        const parsed = item.def.local ? null : parseGithubUrl(item.def.url);
+        if (!item.def.local && !parsed) {
           state.state = "failed";
           state.error = "源链接无法解析。";
           errors.push(`${item.def.ownerRepo} 同步失败：源链接无法解析。`);
@@ -1793,9 +1901,12 @@ async function runDefaultSourcesBootstrap(
         let fetched: Awaited<ReturnType<typeof fetchSourceCatalog>>;
         try {
           state.state = "fetching";
-          state.phase = "拉取目录";
+          state.phase = item.def.local ? "读取本地清单" : "拉取目录";
           await writeProgress(true);
-          fetched = await fetchSourceCatalog(parsed.owner, parsed.repo, onProgress);
+          fetched =
+            item.def.local || !parsed
+              ? localXHotCatalog()
+              : await fetchSourceCatalog(parsed.owner, parsed.repo, onProgress);
         } catch (e) {
           const message = e instanceof Error ? e.message : "同步失败。";
           state.state = "failed";
@@ -1855,6 +1966,7 @@ async function runDefaultSourcesBootstrap(
       total: visible.length,
       done: progress.sources.filter((s) => s.state === "done").length,
       failed,
+      listed: listedCount(),
       catalog: await catalogCount(),
       errors,
     };
@@ -1873,6 +1985,69 @@ async function runDefaultSourcesBootstrap(
       // already cleared
     }
   }
+}
+
+// One-time offering of one default-source group (the legacy
+// ensureSources / ensureBigSources / ensureQualitySources actions;
+// ensureDefaultSources is the normal path now). Auto sources sync
+// immediately; optional sources are only listed as rows — importing
+// them is a manual 同步 in 源管理， never unprompted. The group flag
+// is set once every source is present (and every auto source has
+// synced), so a source the user later removes stays removed.
+async function ensureSourceGroup(
+  ctx: Ctx,
+  flag: string,
+  defs: (typeof ALL_DEFAULT_SOURCES)[number][],
+): Promise<{ added: number; errors: string[] }> {
+  const db = ctx.db<typeof schema>();
+  const meta = await getMeta(ctx);
+  const errors: string[] = [];
+  let added = 0;
+  if (meta[flag] === "1") return { added, errors };
+  let allPresent = true;
+  for (const def of defs) {
+    const [existing] = await db
+      .select()
+      .from(schema.sources)
+      .where(eq(schema.sources.url, def.url));
+    if (existing) {
+      // Auto source present but never synced successfully: retry.
+      // Optional source present-but-empty is the listed state, done.
+      if (def.auto && existing.entryCount === 0) {
+        const synced = await syncSourceById(ctx, existing.id);
+        if (!synced.ok) {
+          allPresent = false;
+          errors.push(`${def.ownerRepo} 同步失败：${synced.error ?? ""}`);
+        }
+      }
+      continue;
+    }
+    const [inserted] = await db
+      .insert(schema.sources)
+      .values({
+        name: def.name,
+        url: def.url,
+        ownerRepo: def.ownerRepo,
+        kind: "list",
+      })
+      .returning();
+    if (!inserted) {
+      allPresent = false;
+      errors.push(`${def.ownerRepo} 添加失败。`);
+      continue;
+    }
+    added += 1;
+    if (!def.auto) continue; // listed only; manual 同步 imports it
+    const synced = await syncSourceById(ctx, inserted.id);
+    if (!synced.ok) {
+      // Keep the source row (sync error recorded on it, retry from
+      // 源管理）; flag waits until the auto source has synced once.
+      allPresent = false;
+      errors.push(`${def.ownerRepo} 同步失败：${synced.error ?? ""}`);
+    }
+  }
+  if (allPresent) await setMeta(ctx, flag, "1");
+  return { added, errors };
 }
 
 // ---------- On-demand GitHub star lookup ----------
@@ -2644,6 +2819,9 @@ const sourceSchema = z.object({
   url: z.string(),
   ownerRepo: z.string(),
   kind: z.string(),
+  // True for the three default sources that import on first entry;
+  // other default sources are listed-only until manually synced.
+  autoImport: z.boolean(),
   entryCount: z.number(),
   starsNum: z.number(),
   starsText: z.string(),
@@ -2759,8 +2937,9 @@ const panelResponse = z.object({
       })
       .nullable(),
     // Background default-source bootstrap: per-source state while
-    // the ten default sources fetch in parallel and land one by
-    // one. Null when not running.
+    // the three auto-import default sources fetch in parallel and
+    // land one by one (the other default sources are only listed
+    // for manual 同步）. Null when not running.
     bootstrap: z
       .object({
         startedAt: z.string(),
@@ -2908,21 +3087,18 @@ export const Actions = {
       );
       const sourceByUrl = new Map(sourceRows.map((s) => [s.url, s]));
       // Mirror of the bootstrap plan's need-work check, read-only:
-      // a not-yet-offered group with a missing/empty source, an
-      // unseeded installed list, or the memory-source fill pending.
+      // any default-source group not yet offered (the bootstrap
+      // imports its auto sources, lists its optional ones, and
+      // records the flag — even when everything is already in
+      // place, so a later removal is never mistaken for pending),
+      // an unseeded installed list, or the memory-source fill
+      // pending. An optional source sitting listed-but-not-imported
+      // does NOT retrigger this once its group flag is set.
       const bootstrapNeeded =
         !bootstrapProgress &&
         (installedRows.length === 0 ||
           meta["memory_sources_seeded"] !== "1" ||
-          DEFAULT_SOURCE_GROUPS.some(
-            (group) =>
-              meta[group.flag] !== "1" &&
-              group.sources.some((def) => {
-                const row = sourceByUrl.get(def.url);
-                if (row) return row.entryCount === 0;
-                return !(group.onlyWhenEmpty && sourceRows.length > 0);
-              }),
-          ));
+          DEFAULT_SOURCE_GROUPS.some((group) => meta[group.flag] !== "1"));
       return {
         sources: sourceRows.map((s) => ({
           id: s.id,
@@ -2930,6 +3106,7 @@ export const Actions = {
           url: s.url,
           ownerRepo: s.ownerRepo,
           kind: s.kind,
+          autoImport: AUTO_DEFAULT_URLS.has(s.url),
           // The importing source shows rows landed so far.
           entryCount:
             syncProgress && syncProgress.ownerRepo === s.ownerRepo
@@ -3110,7 +3287,7 @@ export const Actions = {
   }),
 
   ensureSources: defineAction({
-    description: "One-time addition of the awesome-muse-skills and agentic-awesome-skills sources the user asked for; syncs each newly added source and never re-adds one the user later removed.",
+    description: "One-time offering of the awesome-muse-skills (auto-imports) and agentic-awesome-skills (listed only, manual 同步 imports it) sources; never re-adds one the user later removed.",
     request: z.object({}),
     response: z.object({
       added: z.number(),
@@ -3118,71 +3295,23 @@ export const Actions = {
       errors: z.array(z.string()),
     }),
     async handler(ctx) {
-      // No owner guard, same rationale as seedInitial: this runs as the
-      // post-submit system invocation, takes no input, and only ever
-      // adds these two fixed sources. The meta flag makes it one-time,
-      // so a source the user removes later stays removed.
-      const db = ctx.db<typeof schema>();
-      const meta = await getMeta(ctx);
-      const errors: string[] = [];
-      let added = 0;
-      if (meta["extra_sources_added"] !== "1") {
-        let allPresent = true;
-        for (const extra of EXTRA_SOURCES) {
-          const [existing] = await db
-            .select()
-            .from(schema.sources)
-            .where(eq(schema.sources.url, extra.url));
-          if (existing) {
-            // Present but never synced successfully: retry the sync
-            // instead of treating the source as done.
-            if (existing.entryCount === 0) {
-              const synced = await syncSourceById(ctx, existing.id);
-              if (!synced.ok) {
-                allPresent = false;
-                errors.push(`${extra.ownerRepo} 同步失败：${synced.error ?? ""}`);
-              }
-            }
-            continue;
-          }
-          const [inserted] = await db
-            .insert(schema.sources)
-            .values({
-              name: extra.name,
-              url: extra.url,
-              ownerRepo: extra.ownerRepo,
-              kind: "list",
-            })
-            .returning();
-          if (!inserted) {
-            allPresent = false;
-            errors.push(`${extra.ownerRepo} 添加失败。`);
-            continue;
-          }
-          const synced = await syncSourceById(ctx, inserted.id);
-          if (synced.ok) {
-            added += 1;
-          } else {
-            // Keep the source row (sync error is recorded on it and the
-            // user can retry from source management), but don't set the
-            // one-time flag until every source has synced at least once.
-            allPresent = false;
-            errors.push(`${extra.ownerRepo} 同步失败：${synced.error ?? ""}`);
-          }
-        }
-        if (allPresent) await setMeta(ctx, "extra_sources_added", "1");
-      }
-      const catalogRows = (await db.all(
+      // No owner guard, same rationale as seedInitial: post-submit
+      // system invocation, no input, only ever offers these two
+      // fixed sources, one-time via meta flag.
+      const { added, errors } = await ensureSourceGroup(
+        ctx,
+        "extra_sources_added",
+        EXTRA_SOURCES,
+      );
+      const catalogRows = (await ctx.db<typeof schema>().all(
         sql`SELECT COUNT(*) AS n FROM catalog_entries`,
       )) as { n: number }[];
-      const catalog = catalogRows[0]?.n ?? 0;
       ctx.invalidateQueries();
-      return { added, catalog, errors };
+      return { added, catalog: catalogRows[0]?.n ?? 0, errors };
     },
   }),
-
   ensureBigSources: defineAction({
-    description: "One-time addition of the agent-skills-hub and ComposioHQ/awesome-claude-skills sources the user asked for; syncs each newly added source (the hub import is chunked with live progress) and never re-adds one the user later removed.",
+    description: "One-time listing of the agent-skills-hub and ComposioHQ/awesome-claude-skills sources in 源管理； neither auto-imports — a manual 同步 imports each. Never re-adds one the user later removed.",
     request: z.object({}),
     response: z.object({
       added: z.number(),
@@ -3190,65 +3319,21 @@ export const Actions = {
       errors: z.array(z.string()),
     }),
     async handler(ctx) {
-      // No owner guard, same rationale as ensureSources: post-submit
-      // system invocation, no input, only ever adds these two fixed
-      // sources, one-time via meta flag.
-      const db = ctx.db<typeof schema>();
-      const meta = await getMeta(ctx);
-      const errors: string[] = [];
-      let added = 0;
-      if (meta["big_sources_added"] !== "1") {
-        let allPresent = true;
-        for (const big of BIG_SOURCES) {
-          const [existing] = await db
-            .select()
-            .from(schema.sources)
-            .where(eq(schema.sources.url, big.url));
-          if (existing) {
-            if (existing.entryCount === 0) {
-              const synced = await syncSourceById(ctx, existing.id);
-              if (!synced.ok) {
-                allPresent = false;
-                errors.push(`${big.ownerRepo} 同步失败：${synced.error ?? ""}`);
-              }
-            }
-            continue;
-          }
-          const [inserted] = await db
-            .insert(schema.sources)
-            .values({
-              name: big.name,
-              url: big.url,
-              ownerRepo: big.ownerRepo,
-              kind: "list",
-            })
-            .returning();
-          if (!inserted) {
-            allPresent = false;
-            errors.push(`${big.ownerRepo} 添加失败。`);
-            continue;
-          }
-          const synced = await syncSourceById(ctx, inserted.id);
-          if (synced.ok) {
-            added += 1;
-          } else {
-            allPresent = false;
-            errors.push(`${big.ownerRepo} 同步失败：${synced.error ?? ""}`);
-          }
-        }
-        if (allPresent) await setMeta(ctx, "big_sources_added", "1");
-      }
-      const catalogRows = (await db.all(
+      // No owner guard, same rationale as ensureSources.
+      const { added, errors } = await ensureSourceGroup(
+        ctx,
+        "big_sources_added",
+        BIG_SOURCES,
+      );
+      const catalogRows = (await ctx.db<typeof schema>().all(
         sql`SELECT COUNT(*) AS n FROM catalog_entries`,
       )) as { n: number }[];
-      const catalog = catalogRows[0]?.n ?? 0;
       ctx.invalidateQueries();
-      return { added, catalog, errors };
+      return { added, catalog: catalogRows[0]?.n ?? 0, errors };
     },
   }),
-
   ensureQualitySources: defineAction({
-    description: "One-time addition of the five quality sources the user asked for (anthropics/skills, github/awesome-copilot, anthropics/knowledge-work-plugins, hesreallyhim/awesome-claude-code Skills section, VoltAgent/awesome-agent-skills); syncs each newly added source with progress, folds cross-source duplicates into one card each, and never re-adds one the user later removed.",
+    description: "One-time listing of the five quality sources (anthropics/skills, github/awesome-copilot, anthropics/knowledge-work-plugins, hesreallyhim/awesome-claude-code Skills section, VoltAgent/awesome-agent-skills) in 源管理； none auto-import — a manual 同步 imports each, with cross-source duplicates folded into one card. Never re-adds one the user later removed.",
     request: z.object({}),
     response: z.object({
       added: z.number(),
@@ -3257,61 +3342,17 @@ export const Actions = {
       errors: z.array(z.string()),
     }),
     async handler(ctx) {
-      // No owner guard, same rationale as ensureSources: post-submit
-      // system invocation, no input, only ever adds these five fixed
-      // sources, one-time via meta flag. Small sources first so they
-      // are on the shelf while VoltAgent's official-link resolution
-      // runs; each sync reports progress to the panel.
-      const db = ctx.db<typeof schema>();
-      const meta = await getMeta(ctx);
-      const errors: string[] = [];
-      let added = 0;
-      if (meta["quality_sources_added"] !== "1") {
-        let allPresent = true;
-        for (const quality of QUALITY_SOURCES) {
-          const [existing] = await db
-            .select()
-            .from(schema.sources)
-            .where(eq(schema.sources.url, quality.url));
-          if (existing) {
-            if (existing.entryCount === 0) {
-              const synced = await syncSourceById(ctx, existing.id);
-              if (!synced.ok) {
-                allPresent = false;
-                errors.push(`${quality.ownerRepo} 同步失败：${synced.error ?? ""}`);
-              }
-            }
-            continue;
-          }
-          const [inserted] = await db
-            .insert(schema.sources)
-            .values({
-              name: quality.name,
-              url: quality.url,
-              ownerRepo: quality.ownerRepo,
-              kind: "list",
-            })
-            .returning();
-          if (!inserted) {
-            allPresent = false;
-            errors.push(`${quality.ownerRepo} 添加失败。`);
-            continue;
-          }
-          const synced = await syncSourceById(ctx, inserted.id);
-          if (synced.ok) {
-            added += 1;
-          } else {
-            allPresent = false;
-            errors.push(`${quality.ownerRepo} 同步失败：${synced.error ?? ""}`);
-          }
-        }
-        if (allPresent) await setMeta(ctx, "quality_sources_added", "1");
-      }
+      // No owner guard, same rationale as ensureSources.
+      const { added, errors } = await ensureSourceGroup(
+        ctx,
+        "quality_sources_added",
+        QUALITY_SOURCES,
+      );
       // Full dedup re-pick once here (post-submit, not panel-open):
       // rows stored before dedup existed get folded too.
       await recomputePrimary(ctx);
       await setMeta(ctx, "catalog_dedup_v1", "1");
-      const catalogRows = (await db.all(
+      const catalogRows = (await ctx.db<typeof schema>().all(
         sql`SELECT COUNT(*) AS raw, coalesce(SUM(is_primary), 0) AS primary_n
             FROM catalog_entries`,
       )) as { raw: number; primary_n: number }[];
@@ -3321,9 +3362,8 @@ export const Actions = {
       return { added, catalog, duplicatesMerged, errors };
     },
   }),
-
   ensureDefaultSources: defineAction({
-    description: "Background bootstrap of the ten default sources: seeds the installed snapshot if empty, then fetches every missing/empty default source in parallel and stores each as it lands （先入完的先上架） with per-source progress in the panel; never re-adds a source the user removed unless force=true (owner-only 恢复缺失的默认源）. Runs post-submit and once on panel open when the first import is still pending.",
+    description: "Background bootstrap of the default sources: seeds the installed snapshot if empty, auto-imports only the three default sources （本地 X热门Skill, awesome-muse-skills, awesome-claude-video-skills) in parallel with per-source progress, and merely lists the other default sources in 源管理 for manual 同步； never re-adds a source the user removed unless force=true (owner-only 恢复缺失的默认源）. Runs post-submit and once on panel open when the first import is still pending.",
     request: z.object({
       force: z.boolean().default(false),
     }),
@@ -3333,6 +3373,7 @@ export const Actions = {
       total: z.number(),
       done: z.number(),
       failed: z.number(),
+      listed: z.number(),
       catalog: z.number(),
       errors: z.array(z.string()),
     }),
@@ -4065,7 +4106,7 @@ export const Actions = {
   }),
 
   refreshAll: defineAction({
-    description: "Daily refresh: re-syncs every source catalog and starts an installed-skills rescan via the user's agent.",
+    description: "Daily refresh: re-syncs every imported source catalog (default sources never manually synced stay listed-only and are skipped) and starts an installed-skills rescan via the user's agent.",
     request: z.object({}),
     response: z.object({ ok: z.boolean(), synced: z.number() }),
     async handler(ctx) {
@@ -4073,6 +4114,10 @@ export const Actions = {
       const sourceRows = await ctx.db<typeof schema>().select().from(schema.sources);
       let synced = 0;
       for (const s of sourceRows) {
+        // Optional default sources import only on manual 同步；
+        // the daily refresh must not pull them in unprompted.
+        // Once manually synced once, they refresh like the rest.
+        if (OPTIONAL_DEFAULT_URLS.has(s.url) && !s.lastSyncedAt) continue;
         // A huge source (agent-skills-hub's 61k-entry index) is a
         // ~54MB download + full reimport; daily is wasteful when
         // star counts move slowly at that scale. Weekly in the

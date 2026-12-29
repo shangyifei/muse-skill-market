@@ -1173,12 +1173,18 @@ export function App() {
     mutationFn: (force: boolean) => api.ensureDefaultSources({ force }),
     onSuccess: (r) => {
       if (r.alreadyRunning) return;
+      const listedNote =
+        r.listed > 0
+          ? `其余 ${r.listed} 个默认源只列在源管理里，点「同步」才入库。`
+          : "";
       if (r.failed > 0) {
         setNotice(
-          `默认源入库完成：${r.done}/${r.total} 个源上架，${r.failed} 个失败，可在源管理里点同步重试。`,
+          `默认源入库完成：${r.done}/${r.total} 个自动入库源上架，${r.failed} 个失败，可在源管理里点同步重试。${listedNote}`,
         );
       } else if (r.total > 0) {
-        setNotice(`默认源入库完成：${r.done}/${r.total} 个源已上架。`);
+        setNotice(
+          `默认源入库完成：${r.done}/${r.total} 个自动入库源已上架。${listedNote}`,
+        );
       }
     },
     onError: () => {},
@@ -1715,6 +1721,16 @@ export function App() {
             "全部来源")
           : "全部来源";
 
+  // Default sources beyond the three auto-import ones sit listed in
+  // 源管理 until manually synced; the overview counts only sources
+  // actually in the catalog, and names the rest as awaiting 同步.
+  const importedSourceCount = data.sources.filter(
+    (s) => s.entryCount > 0 || s.lastSyncedAt,
+  ).length;
+  const listedSourceCount = data.sources.filter(
+    (s) => !s.autoImport && s.entryCount === 0 && !s.lastSyncedAt,
+  ).length;
+
   const tabs: { id: Tab; label: string; count: number }[] = [
     { id: "all", label: "全部", count: data.tabs.all.count },
     { id: "installed", label: "已安装", count: data.stats.installed },
@@ -1736,7 +1752,10 @@ export function App() {
             </span>
             <span className="mt-1 block">
               目录 <span className="mono font-semibold tabular-nums text-[var(--text)]">{fmtCount(data.stats.catalog)}</span>
-              （{data.sources.length} 个源
+              （{importedSourceCount} 个源已入库
+              {listedSourceCount > 0
+                ? ` · ${listedSourceCount} 个待手动同步`
+                : ""}
               {data.stats.duplicatesMerged > 0
                 ? ` · ${fmtCount(data.stats.duplicatesMerged)} 条重复已合并`
                 : ""}
@@ -1776,7 +1795,7 @@ export function App() {
           <div className="mt-2" role="status">
             <div className="flex items-center gap-2">
               <span className="shrink-0 text-[11px] tabular-nums text-[var(--dim)]">
-                默认源后台入库 · 已上架 {data.meta.bootstrap.done}/
+                默认源自动入库 · 已上架 {data.meta.bootstrap.done}/
                 {data.meta.bootstrap.total} 个源
                 {data.meta.bootstrap.failed > 0
                   ? ` · ${data.meta.bootstrap.failed} 个失败`
@@ -1894,7 +1913,11 @@ export function App() {
               清单的仓库会整表收录，单个 skill 仓库就收录它自己。同一个
               skill 被多个源收录时，列表里只显示一张卡（优先官方/精选源，
               详情里标注另被哪些源收录）；按单个源筛选时能看该源的全表。
-              同步只拉目录信息，不会安装任何东西。
+              同步只拉目录信息，不会安装任何东西。默认只自动入库三个源：
+              本地源「X热门Skill」（X 热门/清单帖整理的清单，内嵌在面板里，
+              同步即按内嵌清单重新入库，不联网拉取）、awesome-muse-skills
+              和 awesome-claude-video-skills；其他默认源只列在这里，
+              点「同步」才入库，入库后每日刷新会跟着更新。
             </p>
             <form
               className="mt-3 flex flex-col gap-2"
@@ -1945,6 +1968,7 @@ export function App() {
                 <span className="min-w-0 text-xs leading-relaxed text-[var(--dim)]">
                   默认源还缺 {data.meta.missingDefaultSources.length} 个：
                   {data.meta.missingDefaultSources.join("、")}
+                  （恢复后三个自动入库源直接入库，其余只列出、手动同步）
                 </span>
                 <button
                   type="button"
@@ -1981,19 +2005,40 @@ export function App() {
                 <li key={s.id} className="py-3">
                   <div className="flex items-start justify-between gap-3">
                     <div className="min-w-0">
-                      <a
-                        href={s.url}
-                        target="_blank"
-                        rel="noreferrer"
-                        className="mono break-all text-sm font-semibold text-[var(--accent)]"
-                      >
-                        {s.ownerRepo}
-                      </a>
+                      {s.url.startsWith("local://") ? (
+                        <span className="break-all text-sm font-semibold">
+                          {s.ownerRepo}
+                        </span>
+                      ) : (
+                        <a
+                          href={s.url}
+                          target="_blank"
+                          rel="noreferrer"
+                          className="mono break-all text-sm font-semibold text-[var(--accent)]"
+                        >
+                          {s.ownerRepo}
+                        </a>
+                      )}
                       <div className="mt-1 text-xs text-[var(--dim)]">
-                        {s.name} · {s.kind === "list" ? "清单源" : "单个仓库"} · 收录{" "}
-                        {fmtCount(s.entryCount)} 条
-                        {s.starsText ? ` · 源仓库 ★ ${s.starsText}` : ""} · 同步于{" "}
-                        {formatTime(s.lastSyncedAt)}
+                        {s.name} ·{" "}
+                        {s.url.startsWith("local://")
+                          ? "本地清单源"
+                          : s.kind === "list"
+                            ? "清单源"
+                            : "单个仓库"}
+                        {s.entryCount === 0 && !s.lastSyncedAt && !boot ? (
+                          <span className="font-medium text-[var(--accent)]">
+                            {" "}
+                            · 未入库，点同步入库
+                          </span>
+                        ) : (
+                          <>
+                            {" "}
+                            · 收录 {fmtCount(s.entryCount)} 条
+                            {s.starsText ? ` · 源仓库 ★ ${s.starsText}` : ""} ·
+                            同步于 {formatTime(s.lastSyncedAt)}
+                          </>
+                        )}
                         {bootLabel ? (
                           <span className="font-medium text-[var(--accent)]">
                             {" "}
@@ -2005,7 +2050,8 @@ export function App() {
                       </div>
                       {s.syncError && (
                         <div className="mt-1 text-xs text-[var(--red)]">
-                          上次同步失败：{s.syncError}（旧目录保留）
+                          上次同步失败：{s.syncError}
+                          {s.entryCount > 0 ? "（旧目录保留）" : ""}
                         </div>
                       )}
                     </div>
@@ -2024,7 +2070,9 @@ export function App() {
                         {data.meta.syncProgress?.ownerRepo === s.ownerRepo ||
                         (boot && boot.state !== "done" && boot.state !== "failed")
                           ? "同步中…"
-                          : "同步"}
+                          : s.entryCount === 0 && !s.lastSyncedAt
+                            ? "同步入库"
+                            : "同步"}
                       </button>
                       {confirmRemove === s.id ? (
                         <button

@@ -301,6 +301,9 @@ const FIT_TEXT_CATEGORIES = new Set([
   "productivity", "customer-support", "human-resources",
   "operations", "vector databases", "productivity and collaboration",
   "context engineering", "specialized domains",
+  // Local X热门Skill categories (连接/高权限 deliberately absent:
+  // those need local/account access, not plain cloud text work).
+  "x/信息获取", "学习/管理", "视频/短剧", "设计", "通用/开发",
 ]);
 
 export function museFitCatalog(
@@ -579,6 +582,9 @@ const SOURCE_PRIORITY: Record<string, number> = {
   "github/awesome-copilot": 12,
   "hesreallyhim/awesome-claude-code": 20,
   "voltagent/awesome-agent-skills": 21,
+  // Local X热门Skill list: curated hot picks with Chinese
+  // descriptions, so it faces a duplicate over the bulk lists.
+  "x热门skill（本地）": 25,
   "composiohq/awesome-claude-skills": 30,
   "zhuyansen/awesome-claude-video-skills": 31,
   "sickn33/agentic-awesome-skills": 40,

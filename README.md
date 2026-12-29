@@ -6,17 +6,17 @@
 
 **带线上原版源码，安装时由大模型逐字节复制并构建**：`space/` 就是线上技能集市面板的原版源码（React 客户端 + Space 服务端 23 个动作 + 数据库迁移），带哈希校验清单。安装不是把现成面板一键导入：首次使用时，Muse（大模型）会读取 `space/` 源码、逐字节复制（白名单三处除外，见 SKILL.md），再通过 Muse 平台构建成 Space。**这一步需要时间，通常要几分钟（以实际构建为准），不是秒开。**这样做的好处是每个用户装出来和原版完全一致，差异只剩各自的已装清单和目录数字。
 
-**面板先交付、默认十源后台入库**：构建建好 Space 就先交付，面板打开即可用，不用等约七万条全部入完。默认十源在后台**并行拉取、串行入库、先入完的先上架**（`ensureDefaultSources`，构建交付后系统触发；若打开时还没开始，打开面板会自动触发一次），顶部显示「已上架 X/10 个源」和每源拉取中/入库中状态，可以先逛已上架的。拉取失败的源如实标注，可在源管理里点同步重试；用户移除过的默认源不会被自动加回，源管理里有「恢复默认源」按钮。
+**面板先交付、首次只自动入库三源**：构建建好 Space 就先交付，面板打开即可用。十一个默认源里，首次只自动入库三个——本地 X热门Skill（82 条，内嵌清单不用联网）、awesome-muse-skills、awesome-claude-video-skills，后台**并行拉取、串行入库、先入完的先上架**（`ensureDefaultSources`，构建交付后系统触发；若打开时还没开始，打开面板会自动触发一次），顶部显示入库进度和每源拉取中/入库中状态。其余八个默认源只在源管理里列出、不自动入库，想用时手动点「同步」才入库（手动同步后每日刷新会带上它）。这样首次进入快得多，不用等约七万条全部入完。拉取失败的源如实标注，可在源管理里点同步重试；用户移除过的默认源不会被自动加回，源管理里有「恢复默认源」按钮。
 
 ## 它能做什么
 
 - 📦 **已装盘点**：只读扫描系统与自定义技能目录，解析每个 SKILL.md，已装未装分开
-- 🌐 **十源收录**：整表收录十个公开目录源（原五源 + 五个质量源：anthropics/skills、github/awesome-copilot、anthropics/knowledge-work-plugins、hesreallyhim/awesome-claude-code、VoltAgent/awesome-agent-skills，跨源按名字/链接去重合并）（含 Composio 清单与 agent-skills-hub 公开索引），七万条量级，服务端分页不卡；可贴 GitHub 链接添加新源
+- 🌐 **十一源收录**：十一个默认源（本地 X热门Skill 82 条 + 十个公开目录源：原五源 + 五个质量源 anthropics/skills、github/awesome-copilot、anthropics/knowledge-work-plugins、hesreallyhim/awesome-claude-code、VoltAgent/awesome-agent-skills，跨源按名字/链接去重合并；含 Composio 清单与 agent-skills-hub 公开索引），全部手动同步后七万条量级，服务端分页不卡；首次只自动入库三源，其余八源在源管理手动同步；可贴 GitHub 链接添加新源
 - 🚦 **Muse 适配标记**：适合（绿）/ 谨慎（黄）/ 不适合（红），按有没有说明书、云端能不能跑、许可能不能商用、安全评级初筛，点开看判定依据
 - 🔎 **搜索筛选**：名字/用途/分类搜索带联想，分类/来源/适配/星数筛选，全部/已安装/未安装/想装四页签，分类和徽标全中文
 - ⭐ **想装清单**：未装的标记想装、写备注，一键复制安装请求发给 Muse；已装的复制调用示例
 - 🔄 **持续更新**：重新盘点 + 同步源，想装和备注不被冲掉；增量更新不卡顿
-- ⚡ **后台渐进入库**：面板先交付可用，默认十源后台并行拉取、串行入库、先入完先上架，顶部显示已上架 X/10 与每源进度，不用等约七万条入完
+- ⚡ **后台渐进入库**：面板先交付可用，首次只自动入库三源（本地 X热门Skill、awesome-muse-skills、awesome-claude-video-skills）后台并行拉取、串行入库、先入完先上架，顶部显示进度；其余八源手动同步，不用等约七万条入完
 
 ## 安装、构建与入库（实际流程）
 
@@ -26,21 +26,22 @@
        大模型读取 space/ 原版源码 → 逐字节复制（白名单三处除外）
        → 通过 Muse 平台构建 Space → 建好后才能打开
        这不是一键导入现成面板，也不是秒开；构建期间请等它建完
-  └─ 第二步：面板先交付，默认十源后台入库（ensureDefaultSources）
-       十源并行拉取、串行入库、先入完的先上架，约七万条陆续补齐
-       打开面板即可用，顶部显示已上架 X/10 和每源拉取中/入库中进度
+  └─ 第二步：面板先交付，首次只自动入库三源（ensureDefaultSources）
+       本地 X热门Skill + awesome-muse-skills + awesome-claude-video-skills
+       后台并行拉取、串行入库、先入完的先上架；其余八个默认源只列在源管理
+       打开面板即可用，顶部显示入库进度和每源拉取中/入库中状态
        入库期间不重置搜索/滚动/想装标记；失败源标注，可在源管理同步重试
-  └─ 完成：十源上架后撤掉入库进度，报最终已装/目录/未装/适配分布
+  └─ 完成：三源上架后撤掉入库进度；其余八源想用时在源管理手动点同步
 ```
 
-之后再打开已建好的面板，不再重复首次构建和首次入库，直接显示已入库的约七万条；只有日常同步/过期源刷新才在后台更新。
+之后再打开已建好的面板，不再重复首次构建和首次入库，直接显示已入库条目；只有日常同步/过期源刷新才在后台更新（从未手动同步过的默认源不会被每日刷新自动入库）。
 
 - 缓存每源一份，默认 `~/.cache/muse-skill-market/`，24 小时内新鲜缓存直接用、不发请求；过期先展示旧数据再后台刷新。
 - 某个源拉取失败时保留它的缓存旧数据并标明失败，不会把目录误报成空。
 
 ## 面板长什么样
 
-装上后说一句「打开技能集市」：首次先构建面板（需要时间），建好先交付可用，默认十源后台渐进入库补齐约七万条，手机电脑都能看：
+装上后说一句「打开技能集市」：首次先构建面板（需要时间），建好先交付可用，首次只自动入库三源、其余八源在源管理手动同步，手机电脑都能看：
 
 ![技能集市面板截图（电脑端）](assets/screenshot.png)
 
@@ -58,20 +59,26 @@
 
 | 源 | 收录方式 |
 |---|---|
-| [zhuyansen/awesome-claude-video-skills](https://github.com/zhuyansen/awesome-claude-video-skills) | README 中文版整表解析，带星数与安全评级 |
-| [aicodedecode/awesome-muse-skills](https://github.com/aicodedecode/awesome-muse-skills) | 解析 `catalog.csv` 整表收录 |
-| [sickn33/agentic-awesome-skills](https://github.com/sickn33/agentic-awesome-skills) | 解析 `skills_index.json` 整表收录，带风险评级 |
-| [ComposioHQ/awesome-claude-skills](https://github.com/ComposioHQ/awesome-claude-skills) | README 清单解析收录 |
-| [zhuyansen/agent-skills-hub](https://github.com/zhuyansen/agent-skills-hub) | 官方公开索引 ≥5 星约 6.18 万条（全量不授权转载，不抓取） |
+| X热门Skill（本地默认源） | 内嵌清单 82 条（references/x-hot-skills），不用联网，**首次自动入库** |
+| [zhuyansen/awesome-claude-video-skills](https://github.com/zhuyansen/awesome-claude-video-skills) | README 中文版整表解析，带星数与安全评级，**首次自动入库** |
+| [aicodedecode/awesome-muse-skills](https://github.com/aicodedecode/awesome-muse-skills) | 解析 `catalog.csv` 整表收录，**首次自动入库** |
+| [sickn33/agentic-awesome-skills](https://github.com/sickn33/agentic-awesome-skills) | 解析 `skills_index.json` 整表收录，带风险评级，手动同步 |
+| [ComposioHQ/awesome-claude-skills](https://github.com/ComposioHQ/awesome-claude-skills) | README 清单解析收录，手动同步 |
+| [zhuyansen/agent-skills-hub](https://github.com/zhuyansen/agent-skills-hub) | 官方公开索引 ≥5 星约 6.18 万条（全量不授权转载，不抓取），手动同步 |
+| [anthropics/skills](https://github.com/anthropics/skills) | Anthropic 官方技能，手动同步 |
+| [hesreallyhim/awesome-claude-code](https://github.com/hesreallyhim/awesome-claude-code) | 精选目录，只收 Skills 节，手动同步 |
+| [github/awesome-copilot](https://github.com/github/awesome-copilot) | GitHub 官方技能目录，手动同步 |
+| [anthropics/knowledge-work-plugins](https://github.com/anthropics/knowledge-work-plugins) | Anthropic 办公技能，手动同步 |
+| [VoltAgent/awesome-agent-skills](https://github.com/VoltAgent/awesome-agent-skills) | 官方团队分组精选，手动同步 |
 
 添加新源：面板源管理里贴 GitHub 仓库链接。带 `catalog.csv` 或 `skills_index.json` 的清单仓库整表收录，普通清单解析 README，单个 skill 仓库收录自身。
 
-## 十源与大目录（服务端分页）
+## 十一源与大目录（服务端分页）
 
-默认十源：awesome-claude-video-skills、awesome-muse-skills、agentic-awesome-skills、ComposioHQ/awesome-claude-skills、zhuyansen/agent-skills-hub 公开索引，外加五个质量源 anthropics/skills、github/awesome-copilot、anthropics/knowledge-work-plugins、hesreallyhim/awesome-claude-code（只收其 Skills 节）、VoltAgent/awesome-agent-skills；跨源重复按名字/链接去重合并，详情显示多个来源。另有本地清单 references/x-hot-skills.md / .json（X 热门 skill，82 条去重，未逐个安装实测，装前审计）。目录七万量级，**查询全走服务端**：搜索/筛选/排序/分页在服务端 SQL 完成，前端只拉当前页（60 条）；分类/适配/页签计数服务端预聚合缓存；源数据、中文翻译、星数都缓存服务端，过期后台刷新。源再大前端负载不变。
+十一个默认源：本地 X热门Skill（82 条，清单 references/x-hot-skills.md / .json 内嵌进面板 server/src/x-hot-skills.ts，未逐个安装实测，装前审计）、awesome-claude-video-skills、awesome-muse-skills、agentic-awesome-skills、ComposioHQ/awesome-claude-skills、zhuyansen/agent-skills-hub 公开索引，外加五个质量源 anthropics/skills、github/awesome-copilot、anthropics/knowledge-work-plugins、hesreallyhim/awesome-claude-code（只收其 Skills 节）、VoltAgent/awesome-agent-skills。首次只自动入库本地 X热门Skill、awesome-muse-skills、awesome-claude-video-skills 三源，其余八源只列在源管理、手动同步才入库；跨源重复按名字/链接去重合并，详情显示多个来源。全部同步后目录七万量级，**查询全走服务端**：搜索/筛选/排序/分页在服务端 SQL 完成，前端只拉当前页（60 条）；分类/适配/页签计数服务端预聚合缓存；源数据、中文翻译、星数都缓存服务端，过期后台刷新。源再大前端负载不变。
 
 - **agent-skills-hub 只收官方公开索引（≥5 星，约 6.18 万条）**，含星数/分类/安全评级/中文搜索词；其全量目录（约 26.7 万）在站点数据库，NOTICE 声明不授权转载，本项目不抓取全量，源名标注「公开索引 · ≥5星」。
-- **后台入库带进度**：首次默认十源后台并行拉取、串行入库、先入完先上架，面板先交付可用；顶部显示已上架 X/10、失败数和正在处理的源（拉取中/入库中，已入/总数），源管理里每源也有状态。入库期间加源/移除/同步暂时禁用，避免写冲突；面板走只读快路径（缓存计数 + 实时数量），不被入库堵死，加载失败自动重试并提示可能正在入库。加源/同步同样分块入库带进度。
+- **后台入库带进度**：首次只自动入库三源，后台并行拉取、串行入库、先入完先上架，面板先交付可用；顶部显示入库进度、失败数和正在处理的源（拉取中/入库中，已入/总数），源管理里每源也有状态（未入库的默认源标明待手动同步）。入库期间加源/移除/同步暂时禁用，避免写冲突；面板走只读快路径（缓存计数 + 实时数量），不被入库堵死，加载失败自动重试并提示可能正在入库。加源/同步同样分块入库带进度。
 - **筛选计数跟着已选条件走**：分类/来源/适配抽屉里每个选项的条数，都按当前页签、搜索词和另外两个已选筛选重新统计，显示多少点进去就筛出多少；0 条的选项不显示，分类总数也只算过滤后还有条目的。
 
 ## 已安装星数与来源回填
@@ -107,7 +114,7 @@ npx skills add shangyifei/muse-skill-market
 
 对 Muse 说：
 
-- 「打开技能集市」——首次先由大模型复制源码构建面板（需要时间），建好先交付可用，默认十源后台渐进入库补齐约七万条
+- 「打开技能集市」——首次先由大模型复制源码构建面板（需要时间），建好先交付可用，首次只自动入库三源、其余八源手动同步
 - 「看看有什么 skill 能装」——按适配标记和用途推荐
 - 「把这个源加上：<GitHub 链接>」——添加新源整表收录
 - 「刷新面板」——重新盘点 + 同步源，对比变化
@@ -137,14 +144,14 @@ muse-skill-market/
 │   └── screenshot-mobile.png   # 面板截图·移动端（线上原版，已脱敏）
 ├── space/                      # 线上原版源码：安装时大模型逐字节复制并构建 Space（首次需要时间）
 │   ├── client/                 # React 前端（App.tsx / theme.css）
-│   ├── server/src/             # Space 服务端动作（22 个）+ 空种子 seed.ts
+│   ├── server/src/             # Space 服务端动作（23 个）+ 空种子 seed.ts
 │   ├── drizzle/                # 数据库迁移 0001-0010
 │   ├── CHECKSUMS.sha256        # 逐字节校验清单
 │   └── README.md               # 导入说明
 ├── scripts/
 │   └── inventory.py            # 盘点脚本：已装+缓存先行，五源并行补全 catalog，零依赖
 └── references/
-    ├── sources.json            # 盘点脚本默认五源（面板默认十源见上）
+    ├── sources.json            # 盘点脚本默认五源（面板十一个默认源见上）
     ├── x-hot-skills.md         # X 热门 skill 本地清单（82 条，链接清单）
     ├── x-hot-skills.json       # 同上，结构化清单
     ├── category-zh.json        # 分类中文映射
