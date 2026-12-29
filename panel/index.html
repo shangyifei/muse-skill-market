@@ -1,0 +1,78 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>技能集市</title>
+<link rel="stylesheet" href="styles.css">
+</head>
+<body>
+<main class="page">
+  <!-- 入库进度：入库期间常驻顶部，入完消失 -->
+  <section id="syncBar" class="sync" hidden>
+    <div class="sync-line"><span id="syncText">目录同步中</span><span id="syncPct"></span></div>
+    <div class="progress"><div id="syncFill" class="progress-fill"></div></div>
+    <div id="syncSources" class="sync-sources"></div>
+  </section>
+
+  <!-- 概览：紧凑文字行，不是统计大卡片 -->
+  <section class="overview">
+    <div class="overview-main">
+      <p id="ovInstalled">已安装 …</p>
+      <p id="ovCatalog">目录 …</p>
+      <p id="ovFit">未装适配：…</p>
+    </div>
+    <div class="overview-actions">
+      <button id="btnReinventory" class="text-btn" type="button">重新盘点</button>
+      <button id="btnSources" class="text-btn" type="button">源管理</button>
+    </div>
+  </section>
+
+  <div class="search-wrap">
+    <span class="search-icon" aria-hidden="true">⌕</span>
+    <input id="search" type="search" placeholder="搜 skill：名字 / 用途 / 分类" autocomplete="off">
+    <button id="searchClear" class="search-clear" type="button" hidden aria-label="清除搜索">✕</button>
+    <div id="suggest" class="suggest" hidden></div>
+  </div>
+
+  <nav class="tabs" id="tabs">
+    <button type="button" data-tab="all" class="tab active"><span>全部</span><small id="cntAll">…</small></button>
+    <button type="button" data-tab="installed" class="tab"><span>已安装</span><small id="cntInstalled">…</small></button>
+    <button type="button" data-tab="uninstalled" class="tab"><span>未安装</span><small id="cntUninstalled">…</small></button>
+    <button type="button" data-tab="want" class="tab"><span>想装</span><small id="cntWant">…</small></button>
+  </nav>
+
+  <div class="filters">
+    <button type="button" class="filter-btn" data-filter="category"><span>分类</span><span aria-hidden="true">▾</span></button>
+    <button type="button" class="filter-btn" data-filter="source"><span>来源</span><span aria-hidden="true">▾</span></button>
+    <button type="button" class="filter-btn" data-filter="fit"><span>适配</span><span aria-hidden="true">▾</span></button>
+    <button type="button" class="filter-btn" data-filter="sort"><span>星数</span><span aria-hidden="true">▾</span></button>
+  </div>
+
+  <div class="chips-row">
+    <span id="resultCount">筛出 … 条</span>
+    <span id="chips"></span>
+    <button id="clearAll" class="text-btn" type="button" hidden>清除全部</button>
+  </div>
+
+  <section id="list" class="list"></section>
+  <p id="empty" class="empty" hidden>没有符合条件的 skill，换个筛选试试。</p>
+  <button id="more" class="more-btn" type="button" hidden>显示更多</button>
+  <p class="sort-note">星数排序：独立仓库与已装按显示星数从高到低；未装的子目录 skill 排在独立仓库之后，彼此按源仓库星数从高到低；无星数排最后。</p>
+</main>
+
+<div id="drawerMask" class="mask" hidden>
+  <div class="drawer" role="dialog" aria-modal="true">
+    <div class="drawer-grip"></div>
+    <div class="drawer-head"><h2 id="drawerTitle"></h2>
+      <button id="drawerClose" class="icon-btn" type="button" aria-label="关闭">✕</button></div>
+    <p id="drawerHint" class="drawer-hint" hidden>数量已按当前筛选统计</p>
+    <input id="drawerSearch" class="drawer-search" type="search" hidden>
+    <div id="drawerBody" class="drawer-body"></div>
+  </div>
+</div>
+
+<div id="toast" class="toast" hidden></div>
+<script src="app.js"></script>
+</body>
+</html>

@@ -1,6 +1,6 @@
 ---
 name: muse-skill-market
-description: 技能集市（muse-skill-market）。用户说打开技能集市、做 skills 管理面板、skill 太多记不清、想看已安装和未安装的 skill、找新 skill、加 skill 源、判断哪些 skill 适合 Muse 使用、标记想装时使用。渐进式安装：先秒级出面板和已装+缓存目录，五源并行拉取后台补全。盘点本机已安装技能，整表收录五个公开目录源（含 Composio 清单与 agent-skills-hub 公开索引），服务端分页缓存、异步入库进度、已安装星数解析与记忆来源回填，已装未装分开，中文分类、Muse 适配标记（适合/谨慎/不适合）、搜索筛选，生成手机电脑都能看的管理面板。只读盘点，不擅自安装任何 skill，安装前必须审计并经用户确认。
+description: 技能集市（muse-skill-market）。用户说打开技能集市、做 skills 管理面板、skill 太多记不清、想看已安装和未安装的 skill、找新 skill、加 skill 源、判断哪些 skill 适合 Muse 使用、标记想装时使用。带现成面板代码（panel/），安装时直接导入代码不重新构建；渐进式：先秒级出面板和已装+缓存目录，五源并行拉取后台补全。盘点本机已安装技能，整表收录五个公开目录源（含 Composio 清单与 agent-skills-hub 公开索引），服务端分页缓存、异步入库进度、已安装星数解析与记忆来源回填，已装未装分开，中文分类、Muse 适配标记（适合/谨慎/不适合）、搜索筛选，生成手机电脑都能看的管理面板。只读盘点，不擅自安装任何 skill，安装前必须审计并经用户确认。
 ---
 
 # 技能集市（muse-skill-market）
@@ -66,9 +66,9 @@ python3 scripts/inventory.py --json catalog.json --md catalog.md
 - `--no-fetch`：只盘点已安装。
 - 合并去重：已安装标「已安装」，目录里有但没装标「未安装」；每条打 Muse 适配标记并附判定依据，分类映射成中文。拉取失败的源在 `summary.sources` 标明 `state=failed` 和 error，并保留其缓存旧数据，不静默丢弃、不拿失败当空目录。
 
-### 2. 生成管理面板
+### 2. 导入面板代码（不重新构建）
 
-用户说「打开技能集市 / 做 skills 管理面板 / 看看有什么 skill 能装」时，用第一阶段的 catalog.json 先创建一个 Muse 空间（Space）给用户看，手机电脑都适配，严格按 [references/panel-spec.md](references/panel-spec.md) 的规格生成；后续 `source_done` 事件逐源增量补进面板：
+本 skill 自带现成面板代码 `panel/`（index.html / styles.css / app.js / server.py，说明见 panel/README.md）。用户说「打开技能集市 / 做 skills 管理面板 / 看看有什么 skill 能装」时，**直接导入 panel/ 这套代码**创建 Muse 空间（Space），样式交互原样照用，禁止按规格重新生成 UI、禁止改颜色圆角列宽——重新构建就是慢和丑的来源。服务端按 panel/server.py 的接口落地（或直接运行它）。用第一阶段的 catalog.json 先出页面，手机电脑都适配；后续 `source_done` 事件逐源增量补进面板：
 
 - 顶部概览：已安装数（自定义/系统）、目录收录数与源数、未安装数、想装数、未装适配分布
 - 全部/已安装/未安装/想装四页签，搜索带联想和清除，分类/来源/适配/排序筛选，筛选状态可见可一键清
@@ -107,6 +107,8 @@ python3 scripts/inventory.py --json catalog.json --md catalog.md
 - **星数排序统一规则**：独立仓库与已装条目按卡片显示星数降序（已装源仓库星数计入）；未装子目录 skill 一律排在独立仓库之后，彼此按显示的源仓库星数降序；同类条目同规则，不许一部分子目录把源仓库星当自身星数、另一部分不计；无星数排最后，不当 0 星混排。排序说明里写明该规则。
 
 ## 构建硬要求（慢和丑都是不合格）
+
+**第一要求：直接导入 panel/ 现成代码，不重新构建。** 样式一致靠代码，不靠规格复述。只有运行环境确实无法导入代码时，才退回按 references/panel-spec.md 硬规格生成，并逐项声明差异。
 
 别人拉本仓库构建时最容易犯两个错：等五源拉完才出页面（慢）、不按规格自由发挥样式（丑）。两者都禁止：
 
