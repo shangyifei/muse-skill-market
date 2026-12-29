@@ -28,6 +28,7 @@
   --border: #dde0e7;
   --accent: #d9481f;
   --on-accent: #ffffff;
+  --accent-bg: #fdeee8;
   --green: #1a7f4b;
   --green-bg: #e2f2e8;
   --amber: #9a6a12;
@@ -52,6 +53,7 @@
     --border: #2c313d;
     --accent: #f0643a;
     --on-accent: #1a0d07;
+    --accent-bg: #3a2118;
     --green: #4cc07e;
     --green-bg: #173324;
     --amber: #e0b45c;
@@ -122,5 +124,54 @@
   .sheet-panel,
   .sheet-backdrop {
     animation: none;
+  }
+}
+
+/* Action buttons: every state （可点 / 按下 / 进行中 / 锁住） reads
+   differently. Pressing gives a small scale dip; disabled buttons
+   get their state color from the component (dim text on alt
+   surface) instead of a blanket opacity fade, so the label stays
+   legible while it explains itself （等同步完成 / 同步中…）. */
+.btn {
+  -webkit-tap-highlight-color: transparent;
+  transition:
+    background-color 150ms ease,
+    color 150ms ease,
+    transform 100ms ease;
+}
+
+.btn:active:not(:disabled) {
+  transform: scale(0.97);
+}
+
+.btn:disabled {
+  cursor: not-allowed;
+}
+
+.btn-spinner {
+  flex: none;
+  width: 14px;
+  height: 14px;
+  border-radius: 9999px;
+  border: 2px solid currentColor;
+  border-top-color: transparent;
+  animation: btn-spin 700ms linear infinite;
+}
+
+@keyframes btn-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .btn {
+    transition: none;
+  }
+  .btn:active:not(:disabled) {
+    transform: none;
+  }
+  .btn-spinner {
+    animation-duration: 1600ms;
   }
 }

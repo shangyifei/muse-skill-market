@@ -84,6 +84,53 @@ function fmtCount(n: number): string {
   return n.toLocaleString("zh-CN");
 }
 
+// Sync / bootstrap / translation progress. On a phone a single row of
+// [long repo name · counts] [bar] [hint] overflows and clips the hint
+// off-screen, so this stacks: title + percent, full-width bar, then
+// counts left / hint right. Same shape at every width.
+function SyncProgressCard({
+  title,
+  percent,
+  detail,
+  hint,
+  children,
+}: {
+  title: ReactNode;
+  percent: number | null;
+  detail: string;
+  hint: string;
+  children?: ReactNode;
+}) {
+  return (
+    <div
+      role="status"
+      className="mt-3 rounded-2xl bg-[var(--surface)] px-3.5 py-3"
+    >
+      <div className="flex items-baseline justify-between gap-3">
+        <span className="min-w-0 break-all text-[13px] font-medium leading-snug">
+          {title}
+        </span>
+        {percent !== null && (
+          <span className="mono shrink-0 text-[13px] font-semibold tabular-nums text-[var(--accent)]">
+            {percent}%
+          </span>
+        )}
+      </div>
+      <span className="mt-2 block h-1.5 overflow-hidden rounded-full bg-[var(--surface-alt)]">
+        <span
+          className="block h-full rounded-full bg-[var(--accent)] transition-[width] duration-500"
+          style={{ width: `${percent === null ? 8 : Math.min(100, percent)}%` }}
+        />
+      </span>
+      <div className="mt-1.5 flex items-baseline justify-between gap-3 text-[11px] tabular-nums text-[var(--dim)]">
+        <span className="min-w-0">{detail}</span>
+        <span className="shrink-0">{hint}</span>
+      </div>
+      {children}
+    </div>
+  );
+}
+
 // A subdirectory entry's parent repo (…/tree/… links). Only when it
 // is the list source's own repo do the source repo's stars label the
 // card; a cross-repo subdirectory (Composio listing
@@ -198,6 +245,13 @@ function IconStar({ filled, className = "h-[18px] w-[18px]" }: { filled: boolean
       <path d="M12 3.6l2.5 5.2 5.7.7-4.2 4 1.1 5.6L12 16.4l-5.1 2.7L8 13.5 3.8 9.5l5.7-.7L12 3.6z" />
     </svg>
   );
+}
+
+// In-button busy indicator: a running action （同步中 / 盘点中 /
+// 收录中） spins next to its label instead of just fading out, so
+// "working" never looks like "dead".
+function Spinner() {
+  return <span aria-hidden className="btn-spinner" />;
 }
 
 // Bottom sheet replacing the native <select> popups, which render as
@@ -694,8 +748,13 @@ const SkillCard = memo(function SkillCard({
             e.stopPropagation();
             onCopy(item);
           }}
-          className="flex h-10 min-w-0 items-center justify-center whitespace-nowrap rounded-xl bg-[var(--accent)] px-2 text-[13px] font-medium text-[var(--on-accent)]"
+          className={`btn flex h-10 min-w-0 items-center justify-center gap-1.5 whitespace-nowrap rounded-xl px-2 text-[13px] font-medium ${
+            copied
+              ? "bg-[var(--green)] text-white"
+              : "bg-[var(--accent)] text-[var(--on-accent)]"
+          }`}
         >
+          {copied && <IconCheck className="h-4 w-4" />}
           {copied
             ? "已复制，去粘贴"
             : item.installed
@@ -718,7 +777,7 @@ const SkillCard = memo(function SkillCard({
               e.stopPropagation();
               onToggleWant(item, want);
             }}
-            className={`flex h-10 items-center justify-center whitespace-nowrap rounded-xl border text-[13px] font-medium ${
+            className={`btn flex h-10 items-center justify-center whitespace-nowrap rounded-xl border text-[13px] font-medium ${
               want
                 ? "border-[var(--text)] bg-[var(--text)] text-[var(--bg)]"
                 : "border-[var(--border)] bg-[var(--surface)] text-[var(--text)]"
@@ -1821,7 +1880,10 @@ export function App() {
       <main className="mx-auto w-full max-w-3xl px-4 pb-16 lg:max-w-6xl lg:px-6">
         {/* Compact summary: the counts themselves live in the
             segmented tabs below, so no big stat cards up here. */}
-        <section aria-label="概览" className="flex items-center gap-3 pt-4">
+        <section
+          aria-label="概览"
+          className="flex flex-col gap-3 pt-4 sm:flex-row sm:items-center"
+        >
           <p className="min-w-0 flex-1 text-xs leading-relaxed text-[var(--dim)]">
             <span className="block">
               已安装 <span className="mono font-semibold tabular-nums text-[var(--text)]">{data.stats.installed}</span>
@@ -1850,55 +1912,67 @@ export function App() {
               <span className="mono font-semibold tabular-nums text-[var(--red)]">{fmtCount(data.stats.fitUninstalled.unfit)}</span>
             </span>
           </p>
-          <div className="flex shrink-0 flex-col gap-2 lg:flex-row">
-            <button
-              type="button"
-              onClick={() => refreshInventory.mutate()}
-              disabled={refreshInventory.isPending || data.meta.inventoryStatus === "running"}
-              className="flex h-9 w-24 items-center justify-center rounded-xl bg-[var(--surface)] text-xs font-medium text-[var(--accent)] disabled:opacity-50"
-            >
-              重新盘点
-            </button>
+          <div className="flex gap-2 sm:shrink-0 sm:flex-col lg:flex-row">
+            {(() => {
+              const inventoryRunning =
+                refreshInventory.isPending ||
+                data.meta.inventoryStatus === "running";
+              return (
+                <button
+                  type="button"
+                  aria-label="重新盘点已安装的 skill"
+                  aria-busy={inventoryRunning}
+                  onClick={() => refreshInventory.mutate()}
+                  disabled={inventoryRunning}
+                  className={`btn flex h-10 flex-1 items-center justify-center gap-1.5 whitespace-nowrap rounded-xl px-3 text-[13px] font-medium sm:h-9 sm:flex-none sm:text-xs ${
+                    inventoryRunning
+                      ? "bg-[var(--accent-bg)] text-[var(--accent)]"
+                      : "bg-[var(--surface)] text-[var(--accent)]"
+                  }`}
+                >
+                  {inventoryRunning && <Spinner />}
+                  {refreshInventory.isPending
+                    ? "启动盘点…"
+                    : data.meta.inventoryStatus === "running"
+                      ? "盘点中…"
+                      : "重新盘点"}
+                </button>
+              );
+            })()}
             <button
               type="button"
               aria-expanded={showSources}
               onClick={() => setShowSources((v) => !v)}
-              className="flex h-9 w-24 items-center justify-center rounded-xl bg-[var(--surface)] text-xs font-medium text-[var(--accent)]"
+              className={`btn flex h-10 flex-1 items-center justify-center gap-1.5 whitespace-nowrap rounded-xl px-3 text-[13px] font-medium sm:h-9 sm:flex-none sm:text-xs ${
+                showSources
+                  ? "bg-[var(--accent)] text-[var(--on-accent)]"
+                  : "bg-[var(--surface)] text-[var(--accent)]"
+              }`}
             >
-              {showSources ? "收起源管理" : `源管理（${data.sources.length}）`}
+              {showSources
+                ? "收起源管理"
+                : listedSourceCount > 0
+                  ? `源管理 · ${listedSourceCount} 个待同步`
+                  : `源管理（${data.sources.length}）`}
             </button>
           </div>
         </section>
 
         {data.meta.bootstrap && (
-          <div className="mt-2" role="status">
-            <div className="flex items-center gap-2">
-              <span className="shrink-0 text-[11px] tabular-nums text-[var(--dim)]">
-                默认源自动入库 · 已上架 {data.meta.bootstrap.done}/
-                {data.meta.bootstrap.total} 个源
-                {data.meta.bootstrap.failed > 0
-                  ? ` · ${data.meta.bootstrap.failed} 个失败`
-                  : ""}
-              </span>
-              <span className="h-1 min-w-0 flex-1 overflow-hidden rounded-full bg-[var(--surface-alt)]">
-                <span
-                  className="block h-full rounded-full bg-[var(--accent)] transition-[width] duration-500"
-                  style={{
-                    width: `${Math.min(
-                      100,
-                      Math.round(
-                        ((data.meta.bootstrap.done + data.meta.bootstrap.failed) /
-                          Math.max(1, data.meta.bootstrap.total)) *
-                          100,
-                      ),
-                    )}%`,
-                  }}
-                />
-              </span>
-              <span className="shrink-0 text-[11px] text-[var(--dim)]">
-                先入完的先上架，可以先逛
-              </span>
-            </div>
+          <SyncProgressCard
+            title="默认源自动入库"
+            percent={Math.round(
+              ((data.meta.bootstrap.done + data.meta.bootstrap.failed) /
+                Math.max(1, data.meta.bootstrap.total)) *
+                100,
+            )}
+            detail={`已上架 ${data.meta.bootstrap.done}/${data.meta.bootstrap.total} 个源${
+              data.meta.bootstrap.failed > 0
+                ? ` · ${data.meta.bootstrap.failed} 个失败`
+                : ""
+            }`}
+            hint="先入完的先上架，可以先逛"
+          >
             {(() => {
               const active = data.meta.bootstrap.sources.filter(
                 (s) => s.state === "fetching" || s.state === "storing",
@@ -1916,64 +1990,48 @@ export function App() {
                 )
                 .join("、");
               return (
-                <p className="mt-1 truncate text-[11px] text-[var(--dim)]">
+                <p className="mt-1.5 break-all text-[11px] leading-relaxed text-[var(--dim)]">
                   正在处理 {label}
                   {active.length > 2 ? ` 等 ${active.length} 个源` : ""}
                 </p>
               );
             })()}
-          </div>
+          </SyncProgressCard>
         )}
 
         {data.meta.syncProgress && !data.meta.bootstrap && (
-          <div className="mt-2 flex items-center gap-2" role="status">
-            <span className="shrink-0 text-[11px] tabular-nums text-[var(--dim)]">
-              正在同步 {data.meta.syncProgress.ownerRepo} ·{" "}
-              {data.meta.syncProgress.phase}
-              {data.meta.syncProgress.total > 0
-                ? ` ${fmtCount(data.meta.syncProgress.done)}/${fmtCount(data.meta.syncProgress.total)}`
-                : "…"}
-            </span>
-            <span className="h-1 min-w-0 flex-1 overflow-hidden rounded-full bg-[var(--surface-alt)]">
-              <span
-                className="block h-full rounded-full bg-[var(--accent)] transition-[width] duration-500"
-                style={{
-                  width: `${
-                    data.meta.syncProgress.total > 0
-                      ? Math.min(
-                          100,
-                          Math.round(
-                            (data.meta.syncProgress.done /
-                              data.meta.syncProgress.total) *
-                              100,
-                          ),
-                        )
-                      : 8
-                  }%`,
-                }}
-              />
-            </span>
-            <span className="shrink-0 text-[11px] text-[var(--dim)]">
-              可以先逛，条目陆续进来
-            </span>
-          </div>
+          <SyncProgressCard
+            title={
+              <>
+                正在同步{" "}
+                <span className="mono">{data.meta.syncProgress.ownerRepo}</span>
+              </>
+            }
+            percent={
+              data.meta.syncProgress.total > 0
+                ? Math.round(
+                    (data.meta.syncProgress.done /
+                      data.meta.syncProgress.total) *
+                      100,
+                  )
+                : null
+            }
+            detail={
+              data.meta.syncProgress.total > 0
+                ? `${data.meta.syncProgress.phase} ${fmtCount(data.meta.syncProgress.done)} / ${fmtCount(data.meta.syncProgress.total)} 条`
+                : `${data.meta.syncProgress.phase}…`
+            }
+            hint="可以先逛，条目陆续进来"
+          />
         )}
 
         {translateVisible.isPending && pageZhTotal > pageZhDone && (
-          <div className="mt-2 flex items-center gap-2" role="status">
-            <span className="shrink-0 text-[11px] tabular-nums text-[var(--dim)]">
-              本页简介翻译 {pageZhDone}/{pageZhTotal}
-            </span>
-            <span className="h-1 min-w-0 flex-1 overflow-hidden rounded-full bg-[var(--surface-alt)]">
-              <span
-                className="block h-full rounded-full bg-[var(--accent)] transition-[width] duration-500"
-                style={{
-                  width: `${Math.min(100, Math.round((pageZhDone / Math.max(1, pageZhTotal)) * 100))}%`,
-                }}
-              />
-            </span>
-            <span className="shrink-0 text-[11px] text-[var(--dim)]">只译当前页</span>
-          </div>
+          <SyncProgressCard
+            title="本页简介翻译"
+            percent={Math.round((pageZhDone / Math.max(1, pageZhTotal)) * 100)}
+            detail={`${pageZhDone} / ${pageZhTotal} 条`}
+            hint="只译当前页"
+          />
         )}
 
         {notice && (
@@ -1987,17 +2045,25 @@ export function App() {
           <section aria-label="源管理" className="mt-4 rounded-2xl bg-[var(--surface)] p-4">
             <h2 className="text-base font-semibold">收录源</h2>
             <p className="mt-1 text-xs leading-relaxed text-[var(--dim)]">
-              贴一个 GitHub 仓库链接：带结构化目录（catalog.csv /
-              skills_index.json）、技能索引表、插件市场清单或 awesome
-              清单的仓库会整表收录，单个 skill 仓库就收录它自己。同一个
-              skill 被多个源收录时，列表里只显示一张卡（优先官方/精选源，
-              详情里标注另被哪些源收录）；按单个源筛选时能看该源的全表。
-              同步只拉目录信息，不会安装任何东西。默认只自动入库三个源：
-              本地源「X热门Skill」（X 热门/清单帖整理的清单，内嵌在集市里，
-              同步即按内嵌清单重新入库，不联网拉取）、awesome-muse-skills
-              和 awesome-claude-video-skills；其他默认源只列在这里，
-              点「同步」才入库，入库后每日刷新会跟着更新。
+              贴一个 GitHub 仓库链接即可收录；同步只拉目录信息，不会安装任何东西。
+              默认只自动入库三个源，其他源点「同步」才入库。
             </p>
+            <details className="mt-1">
+              <summary className="flex cursor-pointer items-center text-xs font-medium text-[var(--accent)]">
+                收录规则说明
+              </summary>
+              <p className="pb-1 text-xs leading-relaxed text-[var(--dim)]">
+                带结构化目录（catalog.csv / skills_index.json）、技能索引表、
+                插件市场清单或 awesome 清单的仓库会整表收录，单个 skill
+                仓库就收录它自己。同一个 skill 被多个源收录时，列表里只显示
+                一张卡（优先官方/精选源，详情里标注另被哪些源收录）；
+                按单个源筛选时能看该源的全表。默认只自动入库三个源：
+                本地源「X热门Skill」（X 热门/清单帖整理的清单，内嵌在集市里，
+                同步即按内嵌清单重新入库，不联网拉取）、awesome-muse-skills
+                和 awesome-claude-video-skills；其他默认源只列在这里，
+                点「同步」才入库，入库后每日刷新会跟着更新。
+              </p>
+            </details>
             <form
               className="mt-3 flex flex-col gap-2"
               onSubmit={(e) => {
@@ -2016,7 +2082,7 @@ export function App() {
                 placeholder="https://github.com/owner/repo"
                 value={newSourceUrl}
                 onChange={(e) => setNewSourceUrl(e.target.value)}
-                className="h-10 w-full rounded-xl border border-[var(--border)] bg-[var(--bg)] px-3 text-sm"
+                className="h-11 w-full rounded-xl border border-[var(--border)] bg-[var(--bg)] px-3 text-base sm:h-10 sm:text-sm"
               />
               <div className="flex gap-2">
                 <input
@@ -2025,39 +2091,77 @@ export function App() {
                   placeholder="源名称（可选）"
                   value={newSourceName}
                   onChange={(e) => setNewSourceName(e.target.value)}
-                  className="h-10 min-w-0 flex-1 rounded-xl border border-[var(--border)] bg-[var(--bg)] px-3 text-sm"
+                  className="h-11 min-w-0 flex-1 rounded-xl border border-[var(--border)] bg-[var(--bg)] px-3 text-base sm:h-10 sm:text-sm"
                 />
                 <button
                   type="submit"
-                  disabled={addSource.isPending || !!data.meta.bootstrap}
-                  className="flex h-10 shrink-0 items-center justify-center rounded-xl bg-[var(--accent)] px-4 text-sm font-medium text-[var(--on-accent)] disabled:opacity-50"
+                  aria-busy={addSource.isPending}
+                  disabled={
+                    addSource.isPending ||
+                    !!data.meta.bootstrap ||
+                    !!data.meta.syncProgress
+                  }
+                  className={`btn flex h-11 shrink-0 items-center justify-center gap-1.5 whitespace-nowrap rounded-xl px-5 text-sm font-medium sm:h-10 sm:px-4 ${
+                    addSource.isPending
+                      ? "bg-[var(--accent-bg)] text-[var(--accent)]"
+                      : data.meta.bootstrap || data.meta.syncProgress
+                        ? "bg-[var(--surface-alt)] text-[var(--dim)]"
+                        : newSourceUrl.trim()
+                          ? "bg-[var(--accent)] text-[var(--on-accent)]"
+                          : "bg-[var(--surface-alt)] text-[var(--dim)]"
+                  }`}
                 >
+                  {addSource.isPending && <Spinner />}
                   {addSource.isPending
                     ? "收录中…"
                     : data.meta.bootstrap
-                      ? "入库中…"
-                      : "添加源"}
+                      ? "等入库完成"
+                      : data.meta.syncProgress
+                        ? "等同步完成"
+                        : "添加源"}
                 </button>
               </div>
               {sourceError && <p className="text-sm text-[var(--red)]">{sourceError}</p>}
             </form>
 
             {data.meta.missingDefaultSources.length > 0 && !data.meta.bootstrap && (
-              <div className="mt-3 flex items-center justify-between gap-3 rounded-xl bg-[var(--surface-alt)] px-3 py-2">
-                <span className="min-w-0 text-xs leading-relaxed text-[var(--dim)]">
+              <div className="mt-3 flex flex-col gap-2 rounded-xl bg-[var(--surface-alt)] px-3 py-2.5 sm:flex-row sm:items-center sm:justify-between sm:gap-3">
+                <span className="min-w-0 break-all text-xs leading-relaxed text-[var(--dim)]">
                   默认源还缺 {data.meta.missingDefaultSources.length} 个：
                   {data.meta.missingDefaultSources.join("、")}
                   （恢复后三个自动入库源直接入库，其余只列出、手动同步）
                 </span>
                 <button
                   type="button"
+                  aria-busy={ensureDefaultSources.isPending}
                   onClick={() => ensureDefaultSources.mutate(true)}
-                  disabled={ensureDefaultSources.isPending}
-                  className="flex h-9 shrink-0 items-center justify-center rounded-xl bg-[var(--accent)] px-3 text-[13px] font-medium text-[var(--on-accent)] disabled:opacity-50"
+                  disabled={
+                    ensureDefaultSources.isPending || !!data.meta.syncProgress
+                  }
+                  className={`btn flex h-10 shrink-0 items-center justify-center gap-1.5 whitespace-nowrap rounded-xl px-3 text-[13px] font-medium sm:h-9 ${
+                    ensureDefaultSources.isPending
+                      ? "bg-[var(--accent-bg)] text-[var(--accent)]"
+                      : data.meta.syncProgress
+                        ? "bg-[var(--surface)] text-[var(--dim)]"
+                        : "bg-[var(--accent)] text-[var(--on-accent)]"
+                  }`}
                 >
-                  {ensureDefaultSources.isPending ? "入库中…" : "恢复默认源"}
+                  {ensureDefaultSources.isPending && <Spinner />}
+                  {ensureDefaultSources.isPending
+                    ? "入库中…"
+                    : data.meta.syncProgress
+                      ? "等同步完成"
+                      : "恢复默认源"}
                 </button>
               </div>
+            )}
+
+            {(data.meta.syncProgress || data.meta.bootstrap) && (
+              <p role="status" className="mt-3 text-xs leading-relaxed text-[var(--dim)]">
+                {data.meta.bootstrap
+                  ? "默认源正在后台入库，入库完成前各源的同步和移除先锁住。"
+                  : `正在同步 ${data.meta.syncProgress?.ownerRepo}，同步完成前其他源的同步和移除先锁住。`}
+              </p>
             )}
 
             <ul className="mt-4 divide-y divide-[var(--border)]">
@@ -2080,9 +2184,62 @@ export function App() {
                         : boot.state === "failed"
                           ? "入库失败"
                           : "已上架";
+                // Button states, one per situation so a grey button
+                // always says why: this source syncing (spinner) /
+                // queued in the bootstrap / locked while another
+                // source syncs / never imported (primary 同步入库） /
+                // last sync failed （重试） / imported （重新同步）.
+                const notImported = s.entryCount === 0 && !s.lastSyncedAt;
+                const syncingThis =
+                  data.meta.syncProgress?.ownerRepo === s.ownerRepo ||
+                  (syncSource.isPending && syncSource.variables === s.id) ||
+                  boot?.state === "fetching" ||
+                  boot?.state === "storing";
+                const bootWaiting = boot?.state === "waiting";
+                const lockedElsewhere =
+                  !syncingThis &&
+                  !bootWaiting &&
+                  (syncSource.isPending ||
+                    !!data.meta.syncProgress ||
+                    !!data.meta.bootstrap ||
+                    addSource.isPending);
+                const removingThis =
+                  removeSource.isPending && removeSource.variables === s.id;
+                const removeLocked =
+                  removingThis ||
+                  removeSource.isPending ||
+                  syncSource.isPending ||
+                  !!data.meta.syncProgress ||
+                  !!data.meta.bootstrap;
+                const syncLabel = syncingThis
+                  ? boot
+                    ? "入库中…"
+                    : "同步中…"
+                  : bootWaiting
+                    ? "等待入库"
+                    : lockedElsewhere
+                      ? data.meta.bootstrap
+                        ? "等入库完成"
+                        : "等同步完成"
+                      : s.syncError
+                        ? notImported
+                          ? "重试入库"
+                          : "重试同步"
+                        : notImported
+                          ? "同步入库"
+                          : "重新同步";
+                const syncClass = syncingThis
+                  ? "bg-[var(--accent-bg)] text-[var(--accent)]"
+                  : bootWaiting || lockedElsewhere
+                    ? "bg-[var(--surface-alt)] text-[var(--dim)]"
+                    : s.syncError
+                      ? "bg-[var(--red-bg)] text-[var(--red)]"
+                      : notImported
+                        ? "bg-[var(--accent)] font-semibold text-[var(--on-accent)]"
+                        : "bg-[var(--surface-alt)] text-[var(--text)]";
                 return (
                 <li key={s.id} className="py-3">
-                  <div className="flex items-start justify-between gap-3">
+                  <div className="flex flex-col gap-2.5 sm:flex-row sm:items-start sm:justify-between sm:gap-3">
                     <div className="min-w-0">
                       {s.url.startsWith("local://") ? (
                         <span className="break-all text-sm font-semibold">
@@ -2098,7 +2255,7 @@ export function App() {
                           {s.ownerRepo}
                         </a>
                       )}
-                      <div className="mt-1 text-xs text-[var(--dim)]">
+                      <div className="mt-1 break-all text-xs leading-relaxed text-[var(--dim)]">
                         {s.name} ·{" "}
                         {s.url.startsWith("local://")
                           ? "本地清单源"
@@ -2134,45 +2291,65 @@ export function App() {
                         </div>
                       )}
                     </div>
-                    <div className="flex shrink-0 gap-1">
-                      <button
-                        type="button"
-                        aria-label={`同步源 ${s.ownerRepo}`}
-                        onClick={() => syncSource.mutate(s.id)}
-                        disabled={
-                          syncSource.isPending ||
-                          !!data.meta.syncProgress ||
-                          !!data.meta.bootstrap
-                        }
-                        className="h-10 rounded-xl bg-[var(--surface-alt)] px-3 text-[13px] font-medium disabled:opacity-50"
-                      >
-                        {data.meta.syncProgress?.ownerRepo === s.ownerRepo ||
-                        (boot && boot.state !== "done" && boot.state !== "failed")
-                          ? "同步中…"
-                          : s.entryCount === 0 && !s.lastSyncedAt
-                            ? "同步入库"
-                            : "同步"}
-                      </button>
+                    <div className="flex gap-2 sm:shrink-0 sm:gap-1">
                       {confirmRemove === s.id ? (
-                        <button
-                          type="button"
-                          aria-label={`确认移除源 ${s.ownerRepo}`}
-                          onClick={() => removeSource.mutate(s.id)}
-                          disabled={removeSource.isPending || !!data.meta.bootstrap}
-                          className="h-10 rounded-xl bg-[var(--red)] px-3 text-[13px] font-medium text-white disabled:opacity-50"
-                        >
-                          确认移除
-                        </button>
+                        <>
+                          <button
+                            type="button"
+                            aria-label={`取消移除源 ${s.ownerRepo}`}
+                            onClick={() => setConfirmRemove(null)}
+                            disabled={removingThis}
+                            className="btn flex h-10 flex-1 items-center justify-center whitespace-nowrap rounded-xl bg-[var(--surface-alt)] px-3 text-[13px] font-medium text-[var(--text)] sm:flex-none"
+                          >
+                            取消
+                          </button>
+                          <button
+                            type="button"
+                            aria-label={`确认移除源 ${s.ownerRepo}`}
+                            aria-busy={removingThis}
+                            onClick={() => removeSource.mutate(s.id)}
+                            disabled={removeLocked}
+                            className={`btn flex h-10 flex-1 items-center justify-center gap-1.5 whitespace-nowrap rounded-xl px-3 text-[13px] font-medium sm:flex-none ${
+                              removingThis
+                                ? "bg-[var(--red-bg)] text-[var(--red)]"
+                                : "bg-[var(--red)] text-white"
+                            }`}
+                          >
+                            {removingThis && <Spinner />}
+                            {removingThis ? "移除中…" : "确认移除"}
+                          </button>
+                        </>
                       ) : (
-                        <button
-                          type="button"
-                          aria-label={`移除源 ${s.ownerRepo}`}
-                          onClick={() => setConfirmRemove(s.id)}
-                          disabled={!!data.meta.bootstrap}
-                          className="h-10 rounded-xl bg-[var(--surface-alt)] px-3 text-[13px] font-medium text-[var(--red)] disabled:opacity-50"
-                        >
-                          移除
-                        </button>
+                        <>
+                          <button
+                            type="button"
+                            aria-label={`同步源 ${s.ownerRepo}`}
+                            aria-busy={syncingThis}
+                            onClick={() => syncSource.mutate(s.id)}
+                            disabled={syncingThis || bootWaiting || lockedElsewhere}
+                            className={`btn flex h-10 flex-1 items-center justify-center gap-1.5 whitespace-nowrap rounded-xl px-3 text-[13px] font-medium sm:flex-none ${syncClass}`}
+                          >
+                            {syncingThis && <Spinner />}
+                            {syncLabel}
+                          </button>
+                          <button
+                            type="button"
+                            aria-label={
+                              removeLocked
+                                ? `移除源 ${s.ownerRepo}（同步进行中，暂不可移除）`
+                                : `移除源 ${s.ownerRepo}`
+                            }
+                            onClick={() => setConfirmRemove(s.id)}
+                            disabled={removeLocked}
+                            className={`btn flex h-10 w-24 shrink-0 items-center justify-center whitespace-nowrap rounded-xl bg-[var(--surface-alt)] px-3 text-[13px] font-medium sm:w-auto ${
+                              removeLocked
+                                ? "text-[var(--dim)]"
+                                : "text-[var(--red)]"
+                            }`}
+                          >
+                            移除
+                          </button>
+                        </>
                       )}
                     </div>
                   </div>
@@ -2550,10 +2727,19 @@ export function App() {
         {total > shown && (
           <button
             type="button"
+            aria-busy={itemsQuery.isPlaceholderData}
             onClick={() => setShown((n) => n + PAGE)}
-            className="mt-4 flex h-11 w-full items-center justify-center rounded-2xl bg-[var(--surface)] text-sm font-medium"
+            disabled={itemsQuery.isPlaceholderData}
+            className={`btn mt-4 flex h-11 w-full items-center justify-center gap-1.5 rounded-2xl text-sm font-medium ${
+              itemsQuery.isPlaceholderData
+                ? "bg-[var(--accent-bg)] text-[var(--accent)]"
+                : "bg-[var(--surface)] text-[var(--text)]"
+            }`}
           >
-            显示更多（还剩 {total - shown} 条）
+            {itemsQuery.isPlaceholderData && <Spinner />}
+            {itemsQuery.isPlaceholderData
+              ? "加载中…"
+              : `显示更多（还剩 ${total - shown} 条）`}
           </button>
         )}
 

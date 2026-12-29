@@ -3492,6 +3492,15 @@ export const Actions = {
       if (await readBootstrapProgress(ctx)) {
         throw new Error("默认源正在后台入库，等它完成再移除源。");
       }
+      // Same lock as add/sync: removing a source mid-sync (above
+      // all the one syncing) would leave the import writing entries
+      // for a deleted source and race its claims recompute.
+      const activeSync = await readSyncProgress(ctx);
+      if (activeSync) {
+        throw new Error(
+          `${activeSync.ownerRepo} 正在同步（${activeSync.phase}），等它完成再移除源。`,
+        );
+      }
       const db = ctx.db<typeof schema>();
       const removed = await db
         .select({ fullName: schema.catalogEntries.fullName })
