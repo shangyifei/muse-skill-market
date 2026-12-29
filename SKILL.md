@@ -1,6 +1,6 @@
 ---
 name: muse-skill-market
-description: 技能集市（muse-skill-market）。用户说打开技能集市、做 skills 管理面板、skill 太多记不清、想看已安装和未安装的 skill、找新 skill、加 skill 源、判断哪些 skill 适合 Muse 使用、标记想装时使用。带线上原版面板源码（space/，React Space，21个动作）；首次使用由大模型逐字节复制 space/ 源码并通过 Muse 平台构建 Space，需要时间、不是一键导入秒开；渐进式指面板建好打开后，已装与已入库目录先显示，五源后台异步入库补全。盘点本机已安装技能，整表收录五个公开目录源（含 Composio 清单与 agent-skills-hub 公开索引），服务端分页缓存、异步入库进度、已安装星数解析与记忆来源回填，已装未装分开，中文分类、Muse 适配标记（适合/谨慎/不适合）、搜索筛选，生成手机电脑都能看的管理面板。只读盘点，不擅自安装任何 skill，安装前必须审计并经用户确认。创建空间时固定使用仓库根目录 icon.webp 作图标，不随机生成。
+description: 技能集市（muse-skill-market）。用户说打开技能集市、做 skills 管理面板、skill 太多记不清、想看已安装和未安装的 skill、找新 skill、加 skill 源、判断哪些 skill 适合 Muse 使用、标记想装时使用。带线上原版面板源码（space/，React Space，21个动作）；首次使用由大模型逐字节复制 space/ 源码并通过 Muse 平台构建 Space，需要时间、不是一键导入秒开；渐进式指面板建好打开后，已装与已入库目录先显示，五源后台异步入库补全。盘点本机已安装技能，整表收录五个公开目录源（含 Composio 清单与 agent-skills-hub 公开索引），服务端分页缓存、异步入库进度、已安装星数解析与记忆来源回填，已装未装分开，中文分类、Muse 适配标记（适合/谨慎/不适合）、搜索筛选，生成手机电脑都能看的管理面板。只读盘点，不擅自安装任何 skill，安装前必须审计并经用户确认。图标 icon.webp 先保留，Muse 暂不支持自定义 Space 图标，安装后图标由 Muse 自动生成。
 ---
 
 # 技能集市（muse-skill-market）
@@ -70,7 +70,7 @@ python3 scripts/inventory.py --json catalog.json --md catalog.md
 
 ### 2. 首次构建面板（大模型逐字节复制源码构建，需要时间）
 
-`space/` 就是线上技能集市面板的原版源码（React 客户端 + Space 服务端动作 + Drizzle 迁移），不是按规格重写的仿版。用户说「打开技能集市 / 做 skills 管理面板」且面板还没建时，实际流程是：**Muse（大模型）读取 `space/` 整个目录、逐字节复制，再通过 Muse 平台构建成空间（Space）**。这不是一键导入现成面板，构建需要时间（通常几分钟，以实际为准）；开始时就如实告诉用户正在构建、要等一会儿，不要说秒开、不要把渐进式入库说成能省掉构建。图标固定使用仓库根目录 `icon.webp`（橙色购物袋装星星与技能卡片，`space/icon.webp` 同一份），禁止随机生成或更换图标，禁止按规格重新生成 UI、禁止改颜色/圆角/文案/动作——按规格重写就是和原版不一样的来源。
+`space/` 就是线上技能集市面板的原版源码（React 客户端 + Space 服务端动作 + Drizzle 迁移），不是按规格重写的仿版。用户说「打开技能集市 / 做 skills 管理面板」且面板还没建时，实际流程是：**Muse（大模型）读取 `space/` 整个目录、逐字节复制，再通过 Muse 平台构建成空间（Space）**。这不是一键导入现成面板，构建需要时间（通常几分钟，以实际为准）；开始时就如实告诉用户正在构建、要等一会儿，不要说秒开、不要把渐进式入库说成能省掉构建。图标 `icon.webp`（橙色购物袋装星星与技能卡片）先保留在仓库，Muse 目前不支持自定义 Space 图标，安装后图标由 Muse 自动生成、可能与 icon.webp 不一致，如实告诉用户；等支持后再启用，禁止按规格重新生成 UI、禁止改颜色/圆角/文案/动作——按规格重写就是和原版不一样的来源。
 
 只许三处与原版不同（白名单，其余哈希必须一致，见 `space/CHECKSUMS.sha256`）：
 
@@ -115,7 +115,7 @@ python3 scripts/inventory.py --json catalog.json --md catalog.md
 - [ ] `space/` 逐字节复制，`sha256sum -c CHECKSUMS.sha256` 通过（白名单三处逐项声明：seed.ts 本人盘点、MEMORY_SOURCES 本人回填、slug/package name）
 - [ ] 已如实告知：首次构建需要时间、不是一键导入秒开；渐进式只指面板打开后源异步入库先显示
 - [ ] 服务端动作共 21 个：getPanel、queryItems、getFilterCounts、suggestItems、ensureServerIndex、seedInitial、ensureSources、ensureBigSources、ensureMemorySources、addSource、syncSource、removeSource、setMark、refreshInventory、saveInventory、translateVisible、fetchStarsVisible、fetchInstalledStars、setInstalledSource、translateBacklog、refreshAll
-- [ ] 图标是固定 `icon.webp`（橙色购物袋装星星与技能卡片），未随机生成
+- [ ] 已如实告知图标暂不支持自定义，icon.webp 先保留，安装后图标由 Muse 自动生成
 - [ ] 概览三行原文案只换数字，口径标注只在源管理里，手机首屏不撑长
 - [ ] 四页签全部/已安装/未安装/想装，分类/来源/适配/星数四筛选，筛选计数按已选过滤、0 条选项隐藏
 - [ ] 卡片有星数（子目录标「源仓库 ★」、查不到显示「星数查不到 · 去搜 ↗」）和中文简介，星数排序按显示数字降序
