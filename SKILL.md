@@ -1,6 +1,6 @@
 ---
 name: muse-skill-market
-description: 技能集市（muse-skill-market）。用户说打开技能集市、做 skills 管理面板、skill 太多记不清、想看已安装和未安装的 skill、找新 skill、加 skill 源、判断哪些 skill 适合 Muse 使用、标记想装时使用。带线上原版面板源码（space/，React Space，23个动作）；首次使用由大模型逐字节复制 space/ 源码并通过 Muse 平台构建 Space，需要时间、不是一键导入秒开；面板先交付可用，十一个默认源里首次只自动入库三源（本地 X热门Skill 82 条、awesome-muse-skills、awesome-claude-video-skills）后台并行拉取、串行入库、先入完先上架，顶部显示入库进度，其余八源只列在源管理、手动同步才入库，不用等约七万条入完。盘点本机已安装技能，整表收录十个公开目录源（原五源含 Composio 清单与 agent-skills-hub 公开索引，外加 anthropics/skills、github/awesome-copilot、anthropics/knowledge-work-plugins、hesreallyhim/awesome-claude-code、VoltAgent/awesome-agent-skills 五个质量源，跨源去重合并）加本地 X热门Skill 清单，服务端分页缓存、入库进度、已安装星数解析与记忆来源回填，已装未装分开，中文分类、Muse 适配标记（适合/谨慎/不适合）、搜索筛选，生成手机电脑都能看的管理面板。只读盘点，不擅自安装任何 skill，安装前必须审计并经用户确认。图标 icon.webp 先保留，Muse 暂不支持自定义 Space 图标，安装后图标由 Muse 自动生成。
+description: 技能集市（muse-skill-market）。用户说打开技能集市、做 skills 管理面板、skill 太多记不清、想看已安装和未安装的 skill、找新 skill、加 skill 源、判断哪些 skill 适合 Muse 使用、标记想装时使用。带线上原版面板源码（space/，React Space，24个动作）；首次使用由大模型逐字节复制 space/ 源码并通过 Muse 平台构建 Space，需要时间、不是一键导入秒开；面板先交付可用，十一个默认源里首次只自动入库三源（本地 X热门Skill 82 条、awesome-muse-skills、awesome-claude-video-skills）后台并行拉取、串行入库、先入完先上架，顶部显示入库进度，其余八源只列在源管理、手动同步才入库，不用等约七万条入完。盘点本机已安装技能，整表收录十个公开目录源（原五源含 Composio 清单与 agent-skills-hub 公开索引，外加 anthropics/skills、github/awesome-copilot、anthropics/knowledge-work-plugins、hesreallyhim/awesome-claude-code、VoltAgent/awesome-agent-skills 五个质量源，跨源去重合并）加本地 X热门Skill 清单，服务端分页缓存、入库进度、已安装星数解析与记忆来源回填，已装未装分开，中文分类、Muse 适配标记（适合/谨慎/不适合）、搜索筛选，生成手机电脑都能看的管理面板。只读盘点，不擅自安装任何 skill，安装前必须审计并经用户确认。图标 icon.webp 先保留，Muse 暂不支持自定义 Space 图标，安装后图标由 Muse 自动生成。
 ---
 
 # 技能集市（muse-skill-market）
@@ -121,7 +121,7 @@ python3 scripts/inventory.py --json catalog.json --md catalog.md
 
 - [ ] `space/` 逐字节复制，`sha256sum -c CHECKSUMS.sha256` 通过（白名单三处逐项声明：seed.ts 本人盘点、MEMORY_SOURCES 本人回填、slug/package name）
 - [ ] 已如实告知：首次构建需要时间、不是一键导入秒开；面板先交付可用，首次只自动入库三源后台并行拉取、串行入库、先入完先上架，顶部有入库进度，其余八源在源管理手动同步
-- [ ] 服务端动作共 23 个：getPanel、queryItems、getFilterCounts、suggestItems、ensureServerIndex、seedInitial、ensureSources、ensureBigSources、ensureQualitySources、ensureDefaultSources、ensureMemorySources、addSource、syncSource、removeSource、setMark、refreshInventory、saveInventory、translateVisible、fetchStarsVisible、fetchInstalledStars、setInstalledSource、translateBacklog、refreshAll
+- [ ] 服务端动作共 24 个：getPanel、queryItems、getFilterCounts、suggestItems、ensureServerIndex、seedInitial、ensureSources、ensureBigSources、ensureQualitySources、ensureDefaultSources、ensureMemorySources、addSource、syncSource、removeSource、setMark、refreshInventory、saveInventory、translateVisible、fetchStarsVisible、fetchInstalledStars、setInstalledSource、translateBacklog、refreshAll、checkSkillMd
 - [ ] 已如实告知图标暂不支持自定义，icon.webp 先保留，安装后图标由 Muse 自动生成
 - [ ] 概览三行原文案只换数字，口径标注只在源管理里，手机首屏不撑长
 - [ ] 四页签全部/已安装/未安装/想装，分类/来源/适配/星数四筛选，筛选计数按已选过滤、0 条选项隐藏

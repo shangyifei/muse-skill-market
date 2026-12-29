@@ -264,14 +264,17 @@ export const FIT_LABEL: Record<FitLevel, string> = {
 
 // Muse 适配初筛 for an uninstalled catalog entry. The panel has no
 // per-skill dependency manifest, so this is a transparent rule screen
-// over the signals it does have: whether the entry is a skill inside
-// a collection (subdirectory entries carry a SKILL.md by
-// construction; standalone repos may be whole systems with no skill
-// form), the source safety rating, category, and dependency words in
-// the name/description (cloud-runnable toolchain vs GPU / paid API /
+// over the signals it does have: the entry's skill form (a skill
+// inside a collection carries a SKILL.md by construction; a
+// standalone repo may be a whole system with no skill form — until
+// its detail is opened and the repo itself is checked live, which
+// turns "standalone" into "confirmed" or "missing"), the source
+// safety rating, category, and dependency words in the
+// name/description (cloud-runnable toolchain vs GPU / paid API /
 // desktop app / real device). It is a first screen for browsing, not
 // a per-skill audit: the detail view says so, and install still
 // audits first. An installed claim overrides the result to 适合.
+export type SkillForm = "subdir" | "standalone" | "confirmed" | "missing";
 const FIT_TEXT_CATEGORIES = new Set([
   "writing", "document-processing", "spreadsheet-processing",
   "presentation-processing", "research", "marketing", "seo",
@@ -307,10 +310,11 @@ const FIT_TEXT_CATEGORIES = new Set([
 ]);
 
 export function museFitCatalog(
-  isSubdir: boolean,
+  form: SkillForm,
   safetyRaw: string,
   category: string,
   rawText: string,
+  skillMdPath = "",
 ): { level: FitLevel; reasons: string[] } {
   // Strip negations so "无需付费 / no API key" never trips the
   // paid-dependency patterns below.
@@ -332,11 +336,20 @@ export function museFitCatalog(
 
   let score = 0;
   const reasons: string[] = [];
-  if (isSubdir) {
+  if (form === "subdir") {
     score += 2;
     reasons.push("清单收录的 skill，带 SKILL.md 说明书");
+  } else if (form === "confirmed") {
+    score += 2;
+    reasons.push(
+      skillMdPath && skillMdPath !== "SKILL.md"
+        ? `已查仓库：带 SKILL.md（${skillMdPath}）`
+        : "已查仓库：带 SKILL.md 说明书",
+    );
+  } else if (form === "missing") {
+    reasons.push("已查仓库：根目录等常见位置没找到 SKILL.md，可能是整套系统");
   } else {
-    reasons.push("独立仓库，未确认带 SKILL.md，可能是整套系统");
+    reasons.push("独立仓库，未确认带 SKILL.md，可能是整套系统（展开详情会现查仓库）");
   }
   if (safety === "SAFE") {
     score += 1;
@@ -413,7 +426,12 @@ export function museFitCatalog(
     reasons.unshift("安全评级：谨慎");
   }
   if (level === "fit" && softHit) level = "caution";
-  if (level === "fit" && !isSubdir) level = "caution";
+  // Only a confirmed skill form screens as plain 适合： a collection
+  // subdirectory by construction, or a standalone repo whose
+  // SKILL.md the live check actually found.
+  if (level === "fit" && form !== "subdir" && form !== "confirmed") {
+    level = "caution";
+  }
   if (!reasons.length) reasons.push("简介里没有明显的依赖信号，装前审计确认");
   return { level, reasons: reasons.slice(0, 3) };
 }
@@ -434,14 +452,33 @@ export type CatalogEntryLike = {
   // of rows nobody opened would drain forever), while translateVisible
   // still translates whatever is actually on screen.
   skipBacklogTranslate?: boolean;
+  // Live SKILL.md check outcome carried over a resync (see
+  // checkSkillMd): path found, or checked-at with empty path.
+  skillMdPath?: string;
+  skillMdCheckedAt?: Date | null;
 };
 
-// Precomputed query-index fields for one catalog row. Search blob
-// mirrors the old client haystack: name, fullName, category + Chinese
-// label, description + translation, fit label （搜「muse适配适合」).
-export function catalogIndexFields(entry: CatalogEntryLike, descriptionZh: string) {
-  const catLabel = entry.category ? categoryLabel(entry.category) : "";
-  const fitText = [
+// The entry's skill form for the fit screen. officialskills.sh links
+// are VoltAgent's unresolved official skill pages — still a skill
+// inside a collection, not a standalone repo.
+export function skillFormOf(entry: {
+  url: string;
+  skillMdPath?: string;
+  skillMdCheckedAt?: Date | null;
+}): SkillForm {
+  if (entry.url.includes("/tree/") || entry.url.includes("officialskills.sh/")) {
+    return "subdir";
+  }
+  if (entry.skillMdCheckedAt) return entry.skillMdPath ? "confirmed" : "missing";
+  return "standalone";
+}
+
+function fitTextOf(
+  entry: CatalogEntryLike,
+  catLabel: string,
+  descriptionZh: string,
+): string {
+  return [
     entry.repoName,
     entry.fullName,
     entry.category,
@@ -449,26 +486,64 @@ export function catalogIndexFields(entry: CatalogEntryLike, descriptionZh: strin
     entry.description,
     descriptionZh,
   ].join(" ");
+}
+
+// Precomputed query-index fields for one catalog row. Search blob
+// mirrors the old client haystack: name, fullName, category + Chinese
+// label, description + translation, fit label （搜「muse适配适合」).
+export function catalogIndexFields(entry: CatalogEntryLike, descriptionZh: string) {
+  const catLabel = entry.category ? categoryLabel(entry.category) : "";
+  const fitText = fitTextOf(entry, catLabel, descriptionZh);
+  const form = skillFormOf(entry);
   const fit = museFitCatalog(
-    // officialskills.sh links are VoltAgent's unresolved official
-    // skill pages — still a skill inside a collection, not a
-    // standalone repo.
-    entry.url.includes("/tree/") || entry.url.includes("officialskills.sh/"),
+    form,
     entry.safety,
     entry.category,
     fitText,
+    entry.skillMdPath ?? "",
   );
   return {
     fitLevel: fit.level,
     fitReasons: JSON.stringify(fit.reasons),
     catLabel,
     searchText:
-      `${fitText} ${entry.searchExtra ?? ""} muse适配${FIT_LABEL[fit.level]}`.toLowerCase(),
+      `${fitText} ${entry.searchExtra ?? ""} muse适配${FIT_LABEL[fit.level]}${form === "confirmed" ? " 带skill.md 已确认skill" : ""}`.toLowerCase(),
     descNeedsZh: entry.skipBacklogTranslate
       ? 0
       : needsZh(entry.description)
         ? 1
         : 0,
+  };
+}
+
+// Refit one stored row after its live SKILL.md check lands, without
+// rebuilding the search blob from scratch (that would drop the
+// source's searchExtra keywords and any appended translation): only
+// the fit level/reasons change, plus the fit-label token inside the
+// blob. Duplicate listings of the same skill refit from their own
+// category/safety/description, so each source view stays consistent.
+export function skillMdRefitFields(
+  row: typeof schema.catalogEntries.$inferSelect,
+  skillMdPath: string,
+): { fitLevel: FitLevel; fitReasons: string; searchText: string } {
+  const fit = museFitCatalog(
+    skillMdPath ? "confirmed" : "missing",
+    row.safety,
+    row.category,
+    fitTextOf(row, row.catLabel, row.descriptionZh),
+    skillMdPath,
+  );
+  let searchText = row.searchText.replace(
+    /muse适配(适合|谨慎|不适合)/,
+    `muse适配${FIT_LABEL[fit.level]}`,
+  );
+  if (skillMdPath && !searchText.includes("带skill.md")) {
+    searchText += " 带skill.md 已确认skill";
+  }
+  return {
+    fitLevel: fit.level,
+    fitReasons: JSON.stringify(fit.reasons),
+    searchText,
   };
 }
 
@@ -1254,6 +1329,8 @@ function catalogDto(c: typeof schema.catalogEntries.$inferSelect) {
     category: c.category,
     safety: c.safety,
     safetyUrl: c.safetyUrl,
+    skillMdPath: c.skillMdPath,
+    skillMdCheckedAt: c.skillMdCheckedAt ? c.skillMdCheckedAt.toISOString() : null,
   };
 }
 

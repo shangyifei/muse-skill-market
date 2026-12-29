@@ -282,6 +282,7 @@ type SkillCardProps = {
   item: Item;
   isOpen: boolean;
   copied: boolean;
+  skillMdChecking: boolean;
   starsLabel: string;
   sourceName: string;
   catSource: Source | undefined;
@@ -304,6 +305,7 @@ const SkillCard = memo(function SkillCard({
   item,
   isOpen,
   copied,
+  skillMdChecking,
   starsLabel,
   sourceName,
   catSource,
@@ -457,8 +459,20 @@ const SkillCard = memo(function SkillCard({
               依据：{item.fitReasons.join("；")}。
               {item.installed
                 ? ""
-                : "这是按简介、分类和安全评级做的初筛，不是逐个实测；装之前 Muse 会先审计依赖和许可再确认。"}
+                : cat?.skillMdCheckedAt
+                  ? "SKILL.md 已现查仓库确认；其余按简介、分类和安全评级初筛，不是逐个实测；装之前 Muse 会先审计依赖和许可再确认。"
+                  : "这是按简介、分类和安全评级做的初筛，不是逐个实测；装之前 Muse 会先审计依赖和许可再确认。"}
             </p>
+            {skillMdChecking && (
+              <p className="mt-1">正在查仓库有没有 SKILL.md…</p>
+            )}
+            {!skillMdChecking && cat?.skillMdCheckedAt && (
+              <p className="mt-1">
+                {cat.skillMdPath
+                  ? `仓库核查（${formatTime(cat.skillMdCheckedAt)}）：带 SKILL.md${cat.skillMdPath !== "SKILL.md" ? `（${cat.skillMdPath}）` : ""}。`
+                  : `仓库核查（${formatTime(cat.skillMdCheckedAt)}）：根目录等常见位置没找到 SKILL.md。`}
+              </p>
+            )}
           </div>
           {item.catalog?.safety && (
             <div className="rounded-xl bg-[var(--surface-alt)] p-3">
@@ -1252,6 +1266,45 @@ export function App() {
     },
   });
 
+  // Standalone-repo entries screen at most 谨慎 until someone
+  // confirms the repo actually carries a SKILL.md. Opening the
+  // detail live-checks the repo (server-side, cached 30 days) and
+  // patches the card's fit in place — deliberately no items
+  // refetch, so the card being read doesn't vanish from under a
+  // fit filter or jump in the sort order.
+  const [checkingSkillMdId, setCheckingSkillMdId] = useState<number | null>(null);
+  const attemptedSkillMdRef = useRef<Set<number>>(new Set());
+  const checkSkillMd = useMutation({
+    mutationFn: (catalogId: number) => api.checkSkillMd({ catalogId }),
+    onSuccess: (r) => {
+      if (r.status === "error") return;
+      patchItems((d) => ({
+        ...d,
+        items: d.items.map((item) =>
+          item.key === r.key && item.catalog && !item.installed
+            ? {
+                ...item,
+                fit: r.fit,
+                fitReasons: r.fitReasons,
+                catalog: {
+                  ...item.catalog,
+                  skillMdPath: r.skillMdPath,
+                  skillMdCheckedAt: r.skillMdCheckedAt,
+                },
+              }
+            : item,
+        ),
+      }));
+      if (r.status === "found" || r.status === "missing") {
+        // Shell fit counts moved; the list itself stays as read.
+        queryClient.invalidateQueries({ queryKey: ["panel"] });
+        queryClient.invalidateQueries({ queryKey: ["filter-counts"] });
+      }
+    },
+    onError: () => {},
+    onSettled: () => setCheckingSkillMdId(null),
+  });
+
   // Installed skills inventoried locally have no recorded source
   // repo, so their stars resolve on view (source link → catalog
   // match → strict same-name search; see server). Search quota is
@@ -1528,6 +1581,32 @@ export function App() {
     return () => clearInterval(timer);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
+
+  // Detail open = live SKILL.md check for an uninstalled standalone
+  // repo whose form is unconfirmed (or whose check is 30+ days old).
+  // Subdirectory entries carry one by construction; installed skills
+  // already screen 适合. One attempt per entry per panel session —
+  // a failed probe retries on the next visit, not in a loop.
+  const { mutate: checkSkillMdMutate } = checkSkillMd;
+  useEffect(() => {
+    if (!expanded) return;
+    const item = visible.find((i) => i.key === expanded);
+    const cat = item?.catalog;
+    if (!item || item.installed || !cat) return;
+    if (cat.url.includes("/tree/") || cat.url.includes("officialskills.sh/")) return;
+    if (!/^https:\/\/github\.com\/[\w.-]+\/[\w.-]+\/?$/i.test(cat.url)) return;
+    const checkedAt = cat.skillMdCheckedAt
+      ? new Date(cat.skillMdCheckedAt).getTime()
+      : null;
+    if (checkedAt !== null && checkedAt >= Date.now() - 30 * 24 * 60 * 60_000) {
+      return;
+    }
+    if (attemptedSkillMdRef.current.has(cat.id)) return;
+    attemptedSkillMdRef.current.add(cat.id);
+    setCheckingSkillMdId(cat.id);
+    checkSkillMdMutate(cat.id);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [expanded, visibleKey]);
 
   // A catalog sync imports progressively server-side; the shell poll
   // above drives the progress bar. When it finishes, refresh counts
@@ -2398,6 +2477,7 @@ export function App() {
                 item={item}
                 isOpen={expanded === item.key}
                 copied={copiedKey === item.key}
+                skillMdChecking={!!cat && checkingSkillMdId === cat.id}
                 starsLabel={starsLabel}
                 sourceName={catSource?.name ?? ""}
                 catSource={catSource}
@@ -2692,7 +2772,8 @@ export function App() {
           <div className="min-h-0 flex-1 overflow-y-auto pb-safe">
             <p className="px-4 pb-1 pt-1 text-xs leading-relaxed text-[var(--dim)]">
               按有没有 SKILL.md、底层依赖云端能不能跑（ffmpeg / 代码动画能，GPU /
-              付费接口 / 桌面应用不能）、许可和安全评级做的初筛。已安装的默认适合。
+              付费接口 / 桌面应用不能）、许可和安全评级做的初筛。独立仓库展开详情时会现查仓库有没有
+              SKILL.md，查到带说明书且没有其他拦截就改适合。已安装的默认适合。
             </p>
             {facetHint}
             {facetStatus}
@@ -2724,7 +2805,7 @@ export function App() {
               {fitCounts.caution > 0 && (
               <SheetOption
                 label="谨慎"
-                sub="要自备 Key、许可受限，或没确认是 skill 形态"
+                sub="要自备 Key、许可受限，或还没确认是 skill 形态（展开详情现查）"
                 count={fitCounts.caution}
                 selected={fitFilter === "caution"}
                 onSelect={() => {

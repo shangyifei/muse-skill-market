@@ -4,7 +4,7 @@
 
 Installed a hundred Skills in Muse and want to see what else is out there? This skill puts your **installed** and **not-yet-installed** skills on a single panel: what you have, what you don't, what fits Muse, and what you want to install next — all at a glance.
 
-**Ships with the original production source; on install, the model copies it byte for byte and builds it**: `space/` is the original source of the live Skill Market panel (React client + 23 Space server actions + database migrations), with a checksum manifest. Installing is not a one-click import of a ready-made panel: on first use, Muse (the model) reads the `space/` source, copies it byte for byte (except for three whitelisted items — see SKILL.md), and builds it into a Space through the Muse platform. **This takes time — usually a few minutes, depending on the actual build — it is not instant.** The upside is that every user gets exactly the same panel as the original; the only differences are each user's own installed list and catalog numbers.
+**Ships with the original production source; on install, the model copies it byte for byte and builds it**: `space/` is the original source of the live Skill Market panel (React client + 24 Space server actions + database migrations), with a checksum manifest. Installing is not a one-click import of a ready-made panel: on first use, Muse (the model) reads the `space/` source, copies it byte for byte (except for three whitelisted items — see SKILL.md), and builds it into a Space through the Muse platform. **This takes time — usually a few minutes, depending on the actual build — it is not instant.** The upside is that every user gets exactly the same panel as the original; the only differences are each user's own installed list and catalog numbers.
 
 **The panel is delivered first; only three sources auto-ingest on first entry**: once the Space is built it is delivered and usable right away. Of the eleven default sources, only three auto-ingest the first time — the local X热门Skill list (82 entries, embedded, no network needed), awesome-muse-skills, and awesome-claude-video-skills — **fetching in parallel, storing one at a time, and going live as each finishes** (`ensureDefaultSources`, triggered by the system after build delivery, or automatically once on panel open if it has not started yet), with ingestion progress plus per-source fetching/storing state at the top. The other eight default sources are only listed in source management and ingest when you tap Sync there (after a manual sync, the daily refresh includes them). First entry is much faster this way — no waiting for all ~70,000 entries. Failed sources are labeled and can be retried with Sync in source management; a default source you removed is never re-added automatically — use the "Restore default sources" button in source management.
 
@@ -12,7 +12,7 @@ Installed a hundred Skills in Muse and want to see what else is out there? This 
 
 - 📦 **Installed inventory**: read-only scan of system and custom skill directories, parsing every SKILL.md, with installed and not-installed kept separate
 - 🌐 **Eleven-source catalog**: eleven default sources (the local X热门Skill list, 82 entries, plus ten public catalog sources: the original five plus five quality sources — anthropics/skills, github/awesome-copilot, anthropics/knowledge-work-plugins, hesreallyhim/awesome-claude-code, VoltAgent/awesome-agent-skills; cross-source duplicates merged by name/link; including the Composio list and the agent-skills-hub public index), ~70,000 entries once all are synced, server-side pagination so it stays fast; only three sources auto-ingest on first entry, the other eight sync manually in source management; paste a GitHub link to add a new source
-- 🚦 **Muse fit badges**: Good fit (green) / Caution (yellow) / Not a fit (red), screened by whether it has documentation, whether it can run in the cloud, whether its license allows commercial use, and its safety rating — open a card to see the reasoning
+- 🚦 **Muse fit badges**: Good fit (green) / Caution (yellow) / Not a fit (red), screened by whether it has documentation, whether it can run in the cloud, whether its license allows commercial use, and its safety rating — open a card to see the reasoning; a standalone repo not yet confirmed to ship a SKILL.md starts as Caution, and expanding its detail checks the repo live (root / common locations), re-judging and caching the result (re-checked after 30 days)
 - 🔎 **Search and filters**: search by name/purpose/category with suggestions; filter by category/source/fit/stars; four tabs — All / Installed / Not installed / Want to install; categories and badges are in Chinese
 - ⭐ **Want-to-install list**: mark not-installed skills as "want", add notes, and copy an install request to send to Muse in one click; for installed skills, copy a usage example
 - 🔄 **Stays up to date**: re-inventory + source sync without wiping your want list or notes; incremental updates stay smooth
@@ -152,8 +152,8 @@ muse-skill-market/
 │   └── screenshot-mobile.png   # Panel screenshot, mobile (original live panel, sanitized)
 ├── space/                      # Original production source: on install the model copies it byte for byte and builds the Space (first build takes time)
 │   ├── client/                 # React frontend (App.tsx / theme.css)
-│   ├── server/src/             # Space server actions (23) + empty seed seed.ts
-│   ├── drizzle/                # Database migrations 0001-0010
+│   ├── server/src/             # Space server actions (24) + empty seed seed.ts
+│   ├── drizzle/                # Database migrations 0001-0012
 │   ├── CHECKSUMS.sha256        # Byte-for-byte checksum manifest
 │   └── README.md               # Import notes
 ├── scripts/

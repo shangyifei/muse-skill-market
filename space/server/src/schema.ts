@@ -63,6 +63,15 @@ export const catalogEntries = sqliteTable("catalog_entries", {
   // for affected keys on sync/add/remove/inventory (see
   // recomputePrimary in catalog-index.ts).
   isPrimary: integer("is_primary").notNull().default(1),
+  // Live SKILL.md check for standalone-repo entries: the fit screen
+  // caps an unconfirmed standalone repo at 谨慎， so opening its
+  // detail checks the repo itself (root / common skill locations)
+  // and stores the outcome here. skillMdPath non-empty = found at
+  // that path; checkedAt set with empty path = looked, not found in
+  // the common locations. Re-checked after 30 days; carried over
+  // resyncs like looked-up stars.
+  skillMdPath: text("skill_md_path").notNull().default(""),
+  skillMdCheckedAt: integer("skill_md_checked_at", { mode: "timestamp_ms" }),
 });
 
 export const installedSkills = sqliteTable("installed_skills", {

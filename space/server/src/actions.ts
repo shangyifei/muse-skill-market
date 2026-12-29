@@ -16,6 +16,8 @@ import {
   recomputeClaims,
   recomputePrimary,
   setMeta,
+  skillFormOf,
+  skillMdRefitFields,
   suggestItems,
 } from "./catalog-index";
 import { X_HOT_ITEMS, X_HOT_SOURCE } from "./x-hot-skills";
@@ -1416,6 +1418,8 @@ async function storeCatalog(
       starsText: schema.catalogEntries.starsText,
       starsNum: schema.catalogEntries.starsNum,
       starsCheckedAt: schema.catalogEntries.starsCheckedAt,
+      skillMdPath: schema.catalogEntries.skillMdPath,
+      skillMdCheckedAt: schema.catalogEntries.skillMdCheckedAt,
     })
     .from(schema.catalogEntries)
     .where(eq(schema.catalogEntries.sourceId, sourceId));
@@ -1487,9 +1491,21 @@ async function storeCatalog(
             ? null
             : (old?.starsCheckedAt ?? null),
         descriptionZh,
+        // The live SKILL.md check outcome survives a resync like
+        // looked-up stars do; otherwise the daily refresh would flip
+        // a confirmed 适合 back to unconfirmed 谨慎.
+        skillMdPath: old?.skillMdPath ?? "",
+        skillMdCheckedAt: old?.skillMdCheckedAt ?? null,
         // Precomputed query index (fit / category label / search
         // blob) so search-filter-sort-paginate runs in SQL.
-        ...catalogIndexFields(e, descriptionZh),
+        ...catalogIndexFields(
+          {
+            ...e,
+            skillMdPath: old?.skillMdPath ?? "",
+            skillMdCheckedAt: old?.skillMdCheckedAt ?? null,
+          },
+          descriptionZh,
+        ),
       };
     });
     if (chunk.length) await db.insert(schema.catalogEntries).values(chunk);
@@ -2085,6 +2101,51 @@ function parseEntryUrl(url: string): { owner: string; repo: string; subdir: bool
   const m = url.match(/github\.com\/([\w.-]+)\/([\w.-]+?)(\/tree\/.*)?\/?$/i);
   if (!m || !m[1] || !m[2]) return null;
   return { owner: m[1], repo: m[2], subdir: !!m[3] };
+}
+
+// ---------- Live SKILL.md check for standalone repos ----------
+// The fit screen caps a standalone repo at 谨慎 because nothing has
+// confirmed it is skill-shaped. Opening its detail checks the repo
+// itself: HEAD requests against raw.githubusercontent.com at HEAD
+// (the default branch, resolved server-side) for the root and the
+// common skill locations. Raw HEADs don't consume the GitHub API
+// quota the star lookups keep hitting. "missing" is only claimed
+// when every candidate definitively 404s; any network/5xx failure
+// with nothing found is an error and writes nothing, so the next
+// detail open retries instead of recording a guess.
+async function probeSkillMd(
+  owner: string,
+  repo: string,
+  repoName: string,
+): Promise<
+  | { status: "found"; path: string }
+  | { status: "missing" }
+  | { status: "error" }
+> {
+  const candidates = [
+    "SKILL.md",
+    `skills/${repoName}/SKILL.md`,
+    `.claude/skills/${repoName}/SKILL.md`,
+    `${repoName}/SKILL.md`,
+  ];
+  const results = await Promise.all(
+    candidates.map(async (path) => {
+      try {
+        const res = await fetch(rawUrl(owner, repo, "HEAD", path), {
+          method: "HEAD",
+          headers: { "User-Agent": "muse-skills-panel" },
+          signal: AbortSignal.timeout(10_000),
+        });
+        return { path, code: res.status };
+      } catch {
+        return { path, code: 0 };
+      }
+    }),
+  );
+  const found = results.find((r) => r.code === 200);
+  if (found) return { status: "found", path: found.path };
+  if (results.every((r) => r.code === 404)) return { status: "missing" };
+  return { status: "error" };
 }
 
 // ---------- Stars for locally inventoried (installed) skills ----------
@@ -2870,6 +2931,8 @@ const catalogSchema = z.object({
   category: z.string(),
   safety: z.string(),
   safetyUrl: z.string(),
+  skillMdPath: z.string(),
+  skillMdCheckedAt: z.string().nullable(),
 });
 
 const fitCountsSchema = z.object({
@@ -3939,6 +4002,111 @@ export const Actions = {
       await Promise.all(workers);
       // The panel patches these rows into its cache; no full refetch.
       return { ok: true, updated, rateLimited, entryUpdates, sourceUpdates };
+    },
+  }),
+
+  checkSkillMd: defineAction({
+    description: "Live-checks a standalone-repo catalog entry's GitHub repo for a SKILL.md (root and common skill locations) when its detail is opened, stores the outcome, and refits its Muse 适配 level — confirmed skill form can lift 谨慎 to 适合 unless another blocker applies.",
+    request: z.object({
+      catalogId: z.number().int().positive(),
+    }),
+    response: z.object({
+      ok: z.boolean(),
+      status: z.enum(["found", "missing", "cached", "error", "not-applicable"]),
+      catalogId: z.number(),
+      key: z.string(),
+      skillMdPath: z.string(),
+      skillMdCheckedAt: z.string().nullable(),
+      fit: z.enum(["fit", "caution", "unfit"]),
+      fitReasons: z.array(z.string()),
+    }),
+    async handler(ctx, args) {
+      // No owner guard, same rationale as fetchStarsVisible: the
+      // repo comes from a stored catalog row (never the caller), the
+      // probe is four raw HEAD requests, and the outcome is cached
+      // for 30 days — a guest opening the same detail only fills in
+      // the same bounded cache the owner would.
+      const db = ctx.db<typeof schema>();
+      const [entry] = await db
+        .select()
+        .from(schema.catalogEntries)
+        .where(eq(schema.catalogEntries.id, args.catalogId));
+      if (!entry) throw new Error("这条目录记录不存在了，刷新页面再看。");
+      const currentFit = (): "fit" | "caution" | "unfit" =>
+        entry.fitLevel === "fit" || entry.fitLevel === "unfit"
+          ? entry.fitLevel
+          : "caution";
+      const currentReasons = (): string[] => {
+        try {
+          const parsed = JSON.parse(entry.fitReasons) as unknown;
+          return Array.isArray(parsed) ? parsed.map(String) : [];
+        } catch {
+          return [];
+        }
+      };
+      const base = {
+        ok: true,
+        catalogId: entry.id,
+        key: entry.fullName.toLowerCase(),
+        skillMdPath: entry.skillMdPath,
+        skillMdCheckedAt: entry.skillMdCheckedAt
+          ? entry.skillMdCheckedAt.toISOString()
+          : null,
+        fit: currentFit(),
+        fitReasons: currentReasons(),
+      };
+      // Subdirectory entries carry a SKILL.md by construction, and a
+      // non-GitHub link has no repo to probe.
+      const parsed = parseEntryUrl(entry.url);
+      if (!parsed || parsed.subdir || skillFormOf(entry) === "subdir") {
+        return { ...base, status: "not-applicable" as const };
+      }
+      const staleBefore = Date.now() - 30 * 24 * 60 * 60_000;
+      if (
+        entry.skillMdCheckedAt &&
+        entry.skillMdCheckedAt.getTime() >= staleBefore
+      ) {
+        return { ...base, status: "cached" as const };
+      }
+      const probe = await probeSkillMd(parsed.owner, parsed.repo, entry.repoName);
+      if (probe.status === "error") {
+        return { ...base, ok: false, status: "error" as const };
+      }
+      const now = new Date();
+      const skillMdPath = probe.status === "found" ? probe.path : "";
+      // Duplicate listings of the same skill in other sources share
+      // the outcome, refit from each row's own signals.
+      const dupRows = await db
+        .select()
+        .from(schema.catalogEntries)
+        .where(
+          sql`lower(${schema.catalogEntries.fullName}) = ${entry.fullName.toLowerCase()}`,
+        );
+      const statements: BatchItem<"sqlite">[] = dupRows.map((row) =>
+        db
+          .update(schema.catalogEntries)
+          .set({
+            skillMdPath,
+            skillMdCheckedAt: now,
+            ...skillMdRefitFields(row, skillMdPath),
+          })
+          .where(eq(schema.catalogEntries.id, row.id)),
+      );
+      const [first, ...rest] = statements;
+      if (first) await db.batch([first, ...rest]);
+      // Fit counts in the shell aggregates depend on this.
+      await bumpDataVersion(ctx);
+      const refit = skillMdRefitFields(entry, skillMdPath);
+      return {
+        ok: true,
+        status: probe.status,
+        catalogId: entry.id,
+        key: entry.fullName.toLowerCase(),
+        skillMdPath,
+        skillMdCheckedAt: now.toISOString(),
+        fit: refit.fitLevel,
+        fitReasons: JSON.parse(refit.fitReasons) as string[],
+      };
     },
   }),
 
