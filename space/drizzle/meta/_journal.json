@@ -92,6 +92,20 @@
       "when": 1798574844556,
       "tag": "0013_remove_dead_404_repos",
       "breakpoints": true
+    },
+    {
+      "idx": 13,
+      "version": "6",
+      "when": 1798624711946,
+      "tag": "0014_recheck_missing_skill_md",
+      "breakpoints": true
+    },
+    {
+      "idx": 14,
+      "version": "6",
+      "when": 1798625093949,
+      "tag": "0015_count_cache",
+      "breakpoints": true
     }
   ]
 }

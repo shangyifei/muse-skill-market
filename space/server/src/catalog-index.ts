@@ -38,11 +38,48 @@ export async function getMeta(ctx: Ctx): Promise<Record<string, string>> {
 
 // Bumped whenever data the pre-aggregated counts depend on changes
 // (catalog sync, inventory, marks, claims). getAggregates recomputes
-// only when its cached version lags this one.
-export async function bumpDataVersion(ctx: Ctx) {
+// only when its cached version lags this one. catalog_version moves
+// alongside it except for mark changes: the facet cube below does
+// not depend on marks (want counts overlay fresh from user_marks),
+// so tapping 想装 must not force a cube rescan on the next sheet open.
+export async function bumpDataVersion(
+  ctx: Ctx,
+  opts?: { catalog?: boolean },
+) {
   const meta = await getMeta(ctx);
   const next = Number(meta["data_version"] ?? 0) + 1;
   await setMeta(ctx, "data_version", String(next));
+  if (opts?.catalog !== false) {
+    const nextCatalog = Number(meta["catalog_version"] ?? 0) + 1;
+    await setMeta(ctx, "catalog_version", String(nextCatalog));
+  }
+}
+
+// Page translations append Chinese text to search_text, which can
+// move search-result counts without touching any catalog structure.
+// Search-combo cache entries stamp this version too, so they refresh
+// after a translation lands while no-search counts stay cached.
+export async function bumpSearchVersion(ctx: Ctx) {
+  const meta = await getMeta(ctx);
+  const next = Number(meta["search_version"] ?? 0) + 1;
+  await setMeta(ctx, "search_version", String(next));
+}
+
+// Point-load a few meta keys instead of the whole table (which now
+// carries the aggregates and facet cube JSON): the count-cache hit
+// path only needs the version stamps.
+async function getMetaKeys(
+  ctx: Ctx,
+  keys: string[],
+): Promise<Record<string, string>> {
+  const rows = await ctx
+    .db<typeof schema>()
+    .select()
+    .from(schema.panelMeta)
+    .where(inArray(schema.panelMeta.metaKey, keys));
+  const out: Record<string, string> = {};
+  for (const r of rows) out[r.metaKey] = r.value;
+  return out;
 }
 
 export function formatStars(n: number): string {
@@ -839,7 +876,13 @@ export async function ensureCatalogIndex(
 ): Promise<{ backfilled: number }> {
   const meta = knownMeta ?? (await getMeta(ctx));
   const result = await ensureCatalogIndexInner(ctx, meta);
-  await ensureFitPending(ctx, meta);
+  await ensureFitPending(ctx, meta, "fit_pending_v2", false);
+  // Migration 0014 cleared "missing" SKILL.md check stamps (the probe
+  // gained the plugin layout, so old missing verdicts are stale);
+  // refit just those rows — identified by their stored reason —
+  // back to the unchecked screen （待确认 where the recheck can still
+  // move the verdict) instead of leaving them 谨慎 on a dead check.
+  await ensureFitPending(ctx, meta, "fit_pending_v3", true);
   return result;
 }
 
@@ -913,8 +956,10 @@ async function ensureCatalogIndexInner(
 async function ensureFitPending(
   ctx: Ctx,
   meta: Record<string, string>,
+  flag: string,
+  formerMissingOnly: boolean,
 ): Promise<void> {
-  if (meta["fit_pending_v2"] === "1") return;
+  if (meta[flag] === "1") return;
   const importActive = (key: string, freshMs: number): boolean => {
     try {
       const progress = meta[key]
@@ -957,7 +1002,8 @@ async function ensureFitPending(
           AND ${c.skillMdCheckedAt} IS NULL
           AND ${c.fitLevel} <> ''
           AND instr(${c.url}, '/tree/') = 0
-          AND instr(${c.url}, 'officialskills.sh/') = 0`,
+          AND instr(${c.url}, 'officialskills.sh/') = 0
+          ${formerMissingOnly ? sql`AND instr(${c.fitReasons}, '已查仓库：根目录等常见位置没找到') > 0` : sql``}`,
       )
       .orderBy(asc(c.id))
       .limit(5000);
@@ -1024,7 +1070,7 @@ async function ensureFitPending(
     await new Promise((resolve) => setTimeout(resolve, 0));
   }
   if (changed) await bumpDataVersion(ctx);
-  await setMeta(ctx, "fit_pending_v2", "1");
+  await setMeta(ctx, flag, "1");
 }
 
 // ---------- Unified item view (catalog ∪ unclaimed installed) ----------
@@ -1077,6 +1123,16 @@ type PushFilters = Pick<ItemQuery, "tab" | "category" | "source" | "fit"> & {
   // so a source can be browsed as published. filterCounts passes
   // dedupe:false and applies the rule per facet in JS.
   dedupe?: boolean;
+  // Lowercased search term: pushed into the catalog branch as a
+  // search_text prefilter (see branchConditions).
+  searchQ?: string;
+  // Mark keys carrying a note: the only unclaimed rows whose search
+  // blob can match outside search_text (the note is folded in).
+  noteKeys?: string[];
+  // 想装 mark keys for the want tab, loaded by the caller so the
+  // branch can seek the lower(full_name) index per key instead of
+  // scanning the catalog against an IN-subquery.
+  wantKeys?: string[];
 };
 
 function dedupeApplies(push: PushFilters): boolean {
@@ -1107,10 +1163,42 @@ function branchConditions(push: PushFilters): {
   } else if (push.tab === "want") {
     // is_want requires an unclaimed row, which makes the m2 (folder)
     // mark join dead, so the want test is exactly a mark on the
-    // catalog full_name.
-    catalog.push(sql`c.installed_id IS NULL AND lower(c.full_name) IN
-      (SELECT mark_key FROM user_marks WHERE want_install = 1 OR starred = 1)`);
+    // catalog full_name. With the keys loaded, IN (params) seeks the
+    // lower(full_name) index per key; the IN-subquery form scans the
+    // whole catalog (the planner will not drive from user_marks).
+    if (push.wantKeys) {
+      if (push.wantKeys.length) {
+        catalog.push(sql`c.installed_id IS NULL AND lower(c.full_name) IN (${sql.join(
+          push.wantKeys.map((k) => sql`${k}`),
+          sql`, `,
+        )})`);
+      } else {
+        catalog.push(sql`0`);
+      }
+    } else {
+      catalog.push(sql`c.installed_id IS NULL AND lower(c.full_name) IN
+        (SELECT mark_key FROM user_marks WHERE want_install = 1 OR starred = 1)`);
+    }
     installed.push(sql`0`);
+  }
+  if (push.searchQ) {
+    // Search prefilter: a catalog row's search blob is search_text
+    // plus extras that only exist for claimed rows (installed intro /
+    // source / memory / fit tokens) and note-marked rows (the note).
+    // Every other row can only match inside search_text, so the
+    // branch skips building blobs and star expressions for the ~71k
+    // non-matching rows; the outer blob LIKE stays the exact test
+    // for the candidates that pass.
+    const pattern = `%${escapeLike(push.searchQ)}%`;
+    const noteCond = push.noteKeys?.length
+      ? sql` OR lower(c.full_name) IN (${sql.join(
+          push.noteKeys.map((k) => sql`${k}`),
+          sql`, `,
+        )})`
+      : sql``;
+    catalog.push(
+      sql`(c.search_text LIKE ${pattern} ESCAPE '\\' OR c.installed_id IS NOT NULL${noteCond})`,
+    );
   }
   if (push.category) {
     catalog.push(sql`(c.category = ${push.category}
@@ -1572,79 +1660,43 @@ export async function queryItems(
       : sql`ORDER BY name COLLATE NOCASE ASC`;
   type PageRow = { catalog_id: number | null; installed_id: number | null };
   const searching = args.q.trim().length > 0;
+  // Mark keys for the want tab / search prefilter: one tiny table,
+  // loaded only when a branch condition needs the keys as params.
+  let wantKeys: string[] | undefined;
+  let noteKeys: string[] | undefined;
+  if (args.tab === "want" || searching) {
+    const marks = await db
+      .select({
+        markKey: schema.userMarks.markKey,
+        wantInstall: schema.userMarks.wantInstall,
+        starred: schema.userMarks.starred,
+        note: schema.userMarks.note,
+      })
+      .from(schema.userMarks);
+    if (args.tab === "want") {
+      wantKeys = marks
+        .filter((m) => m.wantInstall === 1 || m.starred === 1)
+        .map((m) => m.markKey);
+    }
+    if (searching) {
+      noteKeys = marks.filter((m) => m.note !== "").map((m) => m.markKey);
+    }
+  }
   const union = itemsUnion({
     blob: searching ? "search" : "none",
     needWant: args.tab === "want",
-    push: args,
+    push: {
+      ...args,
+      searchQ: searching ? args.q.trim().toLowerCase() : undefined,
+      noteKeys,
+      wantKeys,
+    },
   });
-  // Tab counts without a second union scan: branchConditions are
-  // exact equivalents of the outer filter, so with the tab left out
-  // the four counts are one indexed catalog aggregate (claimed /
-  // unclaimed / marked-unclaimed) plus the unclaimed-installed
-  // count. A search still counts over the union, since the LIKE
-  // runs on the built search blob — grouped by the tab flags, which
-  // replaces the old plain total count at the same cost.
-  const branch = branchConditions({ ...args, tab: "all" });
-  const countCatalogJoin =
-    args.category || args.source === "custom" || args.source === "system"
-      ? sql`LEFT JOIN installed_skills i ON i.id = c.installed_id`
-      : sql``;
-  const countCatalogWhere = branch.catalog.length
-    ? sql`WHERE ${sql.join(branch.catalog, sql` AND `)}`
-    : sql``;
-  const countInstalledWhere = branch.installed.length
-    ? sql`AND ${sql.join(branch.installed, sql` AND `)}`
-    : sql``;
-  const countsPromise: Promise<TabCounts> = searching
-    ? (async () => {
-        const groups = (await db.all(
-          sql`SELECT is_installed, is_catalog, is_want, COUNT(*) AS n
-              FROM (${itemsUnion({
-                blob: "search",
-                needWant: true,
-                push: { ...args, tab: "all" },
-              })})
-              ${whereClause(filterConditions({ ...args, tab: "all" }))}
-              GROUP BY is_installed, is_catalog, is_want`,
-        )) as { is_installed: number; is_catalog: number; is_want: number; n: number }[];
-        const counts: TabCounts = { all: 0, installed: 0, uninstalled: 0, want: 0 };
-        for (const g of groups) {
-          counts.all += g.n;
-          if (g.is_installed === 1) counts.installed += g.n;
-          if (g.is_catalog === 1 && g.is_installed === 0) counts.uninstalled += g.n;
-          if (g.is_want === 1) counts.want += g.n;
-        }
-        return counts;
-      })()
-    : (async () => {
-        const rows = (await db.all(
-          sql`SELECT claimed, unclaimed, want,
-              (SELECT COUNT(*) FROM installed_skills i
-                 WHERE NOT EXISTS (
-                   SELECT 1 FROM catalog_entries c2 WHERE c2.installed_id = i.id
-                 ) ${countInstalledWhere}) AS unclaimed_installed
-              FROM (
-                SELECT coalesce(SUM(c.installed_id IS NOT NULL), 0) AS claimed,
-                       coalesce(SUM(c.installed_id IS NULL), 0) AS unclaimed,
-                       coalesce(SUM(c.installed_id IS NULL AND lower(c.full_name) IN
-                         (SELECT mark_key FROM user_marks
-                           WHERE want_install = 1 OR starred = 1)), 0) AS want
-                FROM catalog_entries c ${countCatalogJoin} ${countCatalogWhere}
-              )`,
-        )) as {
-          claimed: number;
-          unclaimed: number;
-          want: number;
-          unclaimed_installed: number;
-        }[];
-        const r = rows[0] ?? { claimed: 0, unclaimed: 0, want: 0, unclaimed_installed: 0 };
-        return {
-          all: r.claimed + r.unclaimed + r.unclaimed_installed,
-          installed: r.claimed + r.unclaimed_installed,
-          uninstalled: r.unclaimed,
-          want: r.want,
-        };
-      })();
+  // Tab counts come from the same cached facet groups as the filter
+  // sheets (count_cache / facet cube below): paging and sort changes
+  // re-ask for the same combo and hit the cache instead of paying a
+  // grouped scan over the catalog on every page load.
+  const countsPromise: Promise<TabCounts> = cachedTabCounts(ctx, args);
   const [tabCounts, pageRows] = await Promise.all([
     countsPromise,
     db.all(
@@ -1838,56 +1890,484 @@ export type FilterCounts = {
   };
 };
 
+// ---------- Facet groups, cube pre-aggregation, count cache ----------
+//
+// Every count the panel shows — filter-sheet facets and the faceted
+// tab numbers riding along with queryItems — derives from one set of
+// grouped rows: (primary, claimed, isCatalog, fit, category, source,
+// sourceType, want) -> n. Opening a sheet used to run that GROUP BY
+// over the full itemsUnion (star expressions, sources join and all)
+// on every open: 125–370ms of SQL warm at 71k rows, seconds cold,
+// queued behind the tab prefetches. Now:
+// - no-search groups are a pre-aggregated cube cached in panel_meta,
+//   recomputed once per catalog_version (sync / inventory / refit),
+//   with want counts overlaid fresh from user_marks (marks move
+//   data_version but not catalog_version, so 想装 taps never rescan);
+// - search groups run lean grouped queries (search_text scan plus
+//   the claimed / note-marked extras, no union, no star math);
+// - both filterCounts and tabCounts results persist in count_cache
+//   keyed by the exact filter combo and stamped with data_version
+//   (plus search_version for search combos), so repeat opens, tab
+//   switches, paging and sort changes are a primary-key lookup.
+// Common combos are warmed after sync / inventory / daily refresh
+// (warmCountCache); the client also prefetches the current combo
+// while idle, so a sheet normally opens on a cache hit.
+
+type FacetGroup = {
+  primary: number;
+  claimed: number;
+  isCatalog: number;
+  fit: string;
+  category: string;
+  sourceId: number | null;
+  sourceType: string | null;
+  want: number;
+  n: number;
+};
+
+type CubeGroupRow = {
+  is_primary: number;
+  claimed: number;
+  fit: string;
+  category: string;
+  source_id: number | null;
+  source_type: string | null;
+  n: number;
+};
+
+function groupKey(g: FacetGroup): string {
+  return [
+    g.primary,
+    g.claimed,
+    g.isCatalog,
+    g.fit,
+    g.category,
+    g.sourceId ?? "",
+    g.sourceType ?? "",
+    g.want,
+  ].join("\u0000");
+}
+
+// Move the want-marked rows out of their want=0 groups into want=1
+// twins. The overlay rows are fetched by mark key through the
+// lower(full_name) index (sub-ms per key); driving the join from
+// user_marks instead makes the planner scan the catalog.
+function applyWantOverlay(
+  groups: FacetGroup[],
+  overlay: {
+    is_primary: number;
+    fit: string;
+    category: string;
+    source_id: number | null;
+    n: number;
+  }[],
+): FacetGroup[] {
+  if (!overlay.length) return groups;
+  const byKey = new Map<string, FacetGroup>();
+  for (const g of groups) {
+    // Search groups arrive as main + claimed-extra + note-extra
+    // slices that can share the same dims; merge, never overwrite.
+    const existing = byKey.get(groupKey(g));
+    if (existing) existing.n += g.n;
+    else byKey.set(groupKey(g), { ...g });
+  }
+  for (const o of overlay) {
+    const base: FacetGroup = {
+      primary: o.is_primary,
+      claimed: 0,
+      isCatalog: 1,
+      fit: o.fit,
+      category: o.category,
+      sourceId: o.source_id,
+      sourceType: null,
+      want: 0,
+      n: 0,
+    };
+    const from = byKey.get(groupKey(base));
+    if (from) from.n -= o.n;
+    const toKey = groupKey({ ...base, want: 1 });
+    const to = byKey.get(toKey);
+    if (to) to.n += o.n;
+    else byKey.set(toKey, { ...base, want: 1, n: o.n });
+  }
+  return [...byKey.values()].filter((g) => g.n > 0);
+}
+
+async function loadMarks(ctx: Ctx) {
+  return ctx
+    .db<typeof schema>()
+    .select({
+      markKey: schema.userMarks.markKey,
+      wantInstall: schema.userMarks.wantInstall,
+      starred: schema.userMarks.starred,
+      note: schema.userMarks.note,
+    })
+    .from(schema.userMarks);
+}
+
+function inParams(keys: string[]): SQL {
+  return sql.join(
+    keys.map((k) => sql`${k}`),
+    sql`, `,
+  );
+}
+
+// Want-marked catalog rows grouped by facet dims. With a search
+// pattern, only rows whose full search blob matches (the same blob
+// itemsUnion builds); without one, every want row.
+async function wantOverlayRows(
+  ctx: Ctx,
+  wantKeys: string[],
+  pattern: string | null,
+): Promise<
+  { is_primary: number; fit: string; category: string; source_id: number | null; n: number }[]
+> {
+  if (!wantKeys.length) return [];
+  const db = ctx.db<typeof schema>();
+  type Row = {
+    is_primary: number;
+    fit: string;
+    category: string;
+    source_id: number | null;
+    installed_id: number | null;
+    n: number;
+  };
+  const out: Row[] = [];
+  for (let i = 0; i < wantKeys.length; i += 500) {
+    const keys = wantKeys.slice(i, i + 500);
+    const rows = (await db.all(
+      pattern
+        ? sql`SELECT c.is_primary AS is_primary, c.fit_level AS fit,
+              c.category AS category, c.source_id AS source_id,
+              c.installed_id AS installed_id, COUNT(*) AS n
+            FROM catalog_entries c
+            LEFT JOIN user_marks m1 ON m1.mark_key = lower(c.full_name)
+            WHERE lower(c.full_name) IN (${inParams(keys)})
+              AND (c.search_text || '    ' || coalesce(lower(m1.note), ''))
+                LIKE ${pattern} ESCAPE '\\'
+            GROUP BY 1, 2, 3, 4, 5`
+        : sql`SELECT c.is_primary AS is_primary, c.fit_level AS fit,
+              c.category AS category, c.source_id AS source_id,
+              c.installed_id AS installed_id, COUNT(*) AS n
+            FROM catalog_entries c
+            WHERE lower(c.full_name) IN (${inParams(keys)})
+            GROUP BY 1, 2, 3, 4, 5`,
+    )) as Row[];
+    out.push(...rows);
+  }
+  // Want requires an unclaimed row; claimed rows keep want=0 (the
+  // category fallback to the installed skill never applies here).
+  return out.filter((r) => r.installed_id === null);
+}
+
+async function computeCubeGroups(ctx: Ctx): Promise<FacetGroup[]> {
+  const db = ctx.db<typeof schema>();
+  // One covering-index scan (catalog_list_idx) grouping the catalog;
+  // the installed join only resolves category fallback / source type
+  // for the ~50 claimed rows. No star expressions, no sources join.
+  const catalog = (await db.all(
+    sql`SELECT c.is_primary AS is_primary,
+          CASE WHEN c.installed_id IS NOT NULL THEN 1 ELSE 0 END AS claimed,
+          CASE WHEN c.installed_id IS NOT NULL THEN 'fit' ELSE c.fit_level END AS fit,
+          CASE WHEN c.category <> '' THEN c.category ELSE coalesce(i.category, '') END AS category,
+          c.source_id AS source_id, i.source_type AS source_type, COUNT(*) AS n
+        FROM catalog_entries c
+        LEFT JOIN installed_skills i ON i.id = c.installed_id
+        GROUP BY 1, 2, 3, 4, 5, 6`,
+  )) as CubeGroupRow[];
+  const installed = (await db.all(
+    sql`SELECT i.category AS category, i.source_type AS source_type, COUNT(*) AS n
+        FROM installed_skills i
+        WHERE NOT EXISTS (
+          SELECT 1 FROM catalog_entries c2 WHERE c2.installed_id = i.id
+        )
+        GROUP BY 1, 2`,
+  )) as { category: string; source_type: string; n: number }[];
+  return [
+    ...catalog.map((r) => ({
+      primary: r.is_primary,
+      claimed: r.claimed,
+      isCatalog: 1,
+      fit: r.fit,
+      category: r.category,
+      sourceId: r.source_id,
+      sourceType: r.source_type,
+      want: 0,
+      n: r.n,
+    })),
+    ...installed.map((r) => ({
+      primary: 1,
+      claimed: 1,
+      isCatalog: 0,
+      fit: "fit",
+      category: r.category,
+      sourceId: null,
+      sourceType: r.source_type,
+      want: 0,
+      n: r.n,
+    })),
+  ];
+}
+
+async function getCubeGroups(
+  ctx: Ctx,
+  catalogVersion: string,
+  importing: boolean,
+): Promise<FacetGroup[]> {
+  if (!importing) {
+    const meta = await getMetaKeys(ctx, ["facet_cube", "facet_cube_version"]);
+    if (meta["facet_cube"] && meta["facet_cube_version"] === catalogVersion) {
+      try {
+        return JSON.parse(meta["facet_cube"]) as FacetGroup[];
+      } catch {
+        // fall through and recompute
+      }
+    }
+  }
+  const groups = await computeCubeGroups(ctx);
+  if (!importing) {
+    await setMeta(ctx, "facet_cube", JSON.stringify(groups));
+    await setMeta(ctx, "facet_cube_version", catalogVersion);
+  }
+  return groups;
+}
+
+// Search groups: the same dims over rows whose search blob matches.
+// Decomposition is exact — a blob is search_text plus extras that
+// only claimed rows (installed intro/source/memory/fit tokens) and
+// note-marked rows (the note) can contribute, so the main scan
+// groups search_text matches and two tiny candidate queries add the
+// extra-only matches with the full blob test.
+async function computeSearchGroups(
+  ctx: Ctx,
+  q: string,
+  noteKeys: string[],
+): Promise<FacetGroup[]> {
+  const db = ctx.db<typeof schema>();
+  const pattern = `%${escapeLike(q)}%`;
+  const main = (await db.all(
+    sql`SELECT c.is_primary AS is_primary,
+          CASE WHEN c.installed_id IS NOT NULL THEN 1 ELSE 0 END AS claimed,
+          CASE WHEN c.installed_id IS NOT NULL THEN 'fit' ELSE c.fit_level END AS fit,
+          CASE WHEN c.category <> '' THEN c.category ELSE coalesce(i.category, '') END AS category,
+          c.source_id AS source_id, i.source_type AS source_type, COUNT(*) AS n
+        FROM catalog_entries c
+        LEFT JOIN installed_skills i ON i.id = c.installed_id
+        WHERE c.search_text LIKE ${pattern} ESCAPE '\\'
+        GROUP BY 1, 2, 3, 4, 5, 6`,
+  )) as CubeGroupRow[];
+  // Claimed rows matching only through installed-side extras. CROSS
+  // JOIN drives from the ~150 installed rows through the
+  // installed_id index instead of scanning the catalog.
+  const extraClaimed = (await db.all(
+    sql`SELECT c.is_primary AS is_primary, 1 AS claimed, 'fit' AS fit,
+          CASE WHEN c.category <> '' THEN c.category ELSE coalesce(i.category, '') END AS category,
+          c.source_id AS source_id, i.source_type AS source_type, COUNT(*) AS n
+        FROM installed_skills i
+        CROSS JOIN catalog_entries c ON c.installed_id = i.id
+        LEFT JOIN user_marks m1 ON m1.mark_key = lower(c.full_name)
+        LEFT JOIN user_marks m2 ON m2.mark_key = lower(i.folder)
+        WHERE c.search_text NOT LIKE ${pattern} ESCAPE '\\'
+          AND (c.search_text
+            || ' ' || coalesce(lower(i.intro), '')
+            || ' ' || coalesce(lower(i.intro_zh), '')
+            || ' ' || coalesce(lower(i.source_url), '')
+            || ' ' || coalesce(lower(m1.note), lower(m2.note), '')
+            || CASE WHEN i.source_origin = 'memory' THEN ' 来源 记忆 安装记录' ELSE '' END
+            || ' muse适配适合') LIKE ${pattern} ESCAPE '\\'
+        GROUP BY 1, 2, 3, 4, 5, 6`,
+  )) as CubeGroupRow[];
+  const extraNote: CubeGroupRow[] = [];
+  for (let i = 0; i < noteKeys.length; i += 500) {
+    const keys = noteKeys.slice(i, i + 500);
+    const rows = (await db.all(
+      sql`SELECT c.is_primary AS is_primary, 0 AS claimed, c.fit_level AS fit,
+            c.category AS category, c.source_id AS source_id,
+            NULL AS source_type, c.installed_id AS installed_id, COUNT(*) AS n
+          FROM catalog_entries c
+          LEFT JOIN user_marks m1 ON m1.mark_key = lower(c.full_name)
+          WHERE lower(c.full_name) IN (${inParams(keys)})
+            AND c.search_text NOT LIKE ${pattern} ESCAPE '\\'
+            AND (c.search_text || '    ' || coalesce(lower(m1.note), ''))
+              LIKE ${pattern} ESCAPE '\\'
+          GROUP BY 1, 2, 3, 4, 5, 6, 7`,
+    )) as (CubeGroupRow & { installed_id: number | null })[];
+    // Claimed note rows already counted via extraClaimed.
+    extraNote.push(...rows.filter((r) => r.installed_id === null));
+  }
+  const installed = (await db.all(
+    sql`SELECT i.category AS category, i.source_type AS source_type, COUNT(*) AS n
+        FROM installed_skills i
+        LEFT JOIN user_marks m ON m.mark_key = lower(i.folder)
+        WHERE NOT EXISTS (
+            SELECT 1 FROM catalog_entries c2 WHERE c2.installed_id = i.id
+          )
+          AND (lower(i.folder || ' ' || i.name || ' ' || i.category || ' ' || i.intro
+              || ' ' || i.intro_zh || ' ' || i.source_url)
+            || ' ' || coalesce(lower(m.note), '')
+            || CASE WHEN i.source_origin = 'memory' THEN ' 来源 记忆 安装记录' ELSE '' END
+            || ' muse适配适合') LIKE ${pattern} ESCAPE '\\'
+        GROUP BY 1, 2`,
+  )) as { category: string; source_type: string; n: number }[];
+  return [
+    ...[...main, ...extraClaimed, ...extraNote].map((r) => ({
+      primary: r.is_primary,
+      claimed: r.claimed,
+      isCatalog: 1,
+      fit: r.fit,
+      category: r.category,
+      sourceId: r.source_id,
+      sourceType: r.source_type,
+      want: 0,
+      n: r.n,
+    })),
+    ...installed.map((r) => ({
+      primary: 1,
+      claimed: 1,
+      isCatalog: 0,
+      fit: "fit",
+      category: r.category,
+      sourceId: null,
+      sourceType: r.source_type,
+      want: 0,
+      n: r.n,
+    })),
+  ];
+}
+
+async function getFacetGroups(
+  ctx: Ctx,
+  q: string,
+  meta: Record<string, string>,
+  importing: boolean,
+): Promise<FacetGroup[]> {
+  const marks = await loadMarks(ctx);
+  const wantKeys = marks
+    .filter((m) => m.wantInstall === 1 || m.starred === 1)
+    .map((m) => m.markKey);
+  if (!q) {
+    const groups = await getCubeGroups(
+      ctx,
+      meta["catalog_version"] ?? "0",
+      importing,
+    );
+    return applyWantOverlay(groups, await wantOverlayRows(ctx, wantKeys, null));
+  }
+  const noteKeys = marks.filter((m) => m.note !== "").map((m) => m.markKey);
+  const groups = await computeSearchGroups(ctx, q, noteKeys);
+  return applyWantOverlay(
+    groups,
+    await wantOverlayRows(ctx, wantKeys, `%${escapeLike(q)}%`),
+  );
+}
+
+// Count-cache plumbing. The version stamp is data_version (moves on
+// sync / inventory / refit / marks) plus search_version for search
+// combos (moves when a translation appends to search_text). While a
+// source import is landing rows the cache is bypassed entirely, so
+// counts track the growing catalog like they did before caching.
+async function countCacheContext(ctx: Ctx): Promise<{
+  meta: Record<string, string>;
+  importing: boolean;
+  stamp: (q: string) => string;
+}> {
+  const meta = await getMetaKeys(ctx, [
+    "data_version",
+    "catalog_version",
+    "search_version",
+    "sync_progress",
+    "bootstrap_progress",
+  ]);
+  const importing = !!(meta["sync_progress"] || meta["bootstrap_progress"]);
+  return {
+    meta,
+    importing,
+    stamp: (q: string) =>
+      q
+        ? `${meta["data_version"] ?? "0"}:${meta["search_version"] ?? "0"}`
+        : (meta["data_version"] ?? "0"),
+  };
+}
+
+async function countCacheGet<T>(
+  ctx: Ctx,
+  key: string,
+  stamp: string,
+): Promise<T | null> {
+  const rows = await ctx
+    .db<typeof schema>()
+    .select()
+    .from(schema.countCache)
+    .where(eq(schema.countCache.cacheKey, key));
+  const row = rows[0];
+  if (!row || row.version !== stamp) return null;
+  try {
+    return JSON.parse(row.payload) as T;
+  } catch {
+    return null;
+  }
+}
+
+async function countCachePut(
+  ctx: Ctx,
+  key: string,
+  stamp: string,
+  payload: unknown,
+): Promise<void> {
+  const values = {
+    cacheKey: key,
+    version: stamp,
+    payload: JSON.stringify(payload),
+    createdAt: new Date(),
+  };
+  await ctx
+    .db<typeof schema>()
+    .insert(schema.countCache)
+    .values(values)
+    .onConflictDoUpdate({
+      target: schema.countCache.cacheKey,
+      set: {
+        version: values.version,
+        payload: values.payload,
+        createdAt: values.createdAt,
+      },
+    });
+}
+
+function inTab(tab: TabId, g: FacetGroup): boolean {
+  if (tab === "installed") return g.claimed === 1;
+  if (tab === "uninstalled") return g.isCatalog === 1 && g.claimed === 0;
+  if (tab === "want") return g.want === 1;
+  return true;
+}
+
 export async function filterCounts(
   ctx: Ctx,
   args: Pick<ItemQuery, "tab" | "q" | "category" | "source" | "fit">,
 ): Promise<FilterCounts> {
-  const db = ctx.db<typeof schema>();
-  // Tab + search go into SQL; category/source/fit are applied per
-  // facet below, so one grouped scan serves all three sheets.
-  const where = whereClause(
-    filterConditions({
-      ...args,
-      category: "",
-      source: "",
-      fit: "",
-      sort: "stars",
-      offset: 0,
-      limit: 1,
-    }),
+  const q = args.q.trim().toLowerCase();
+  const { meta, importing, stamp } = await countCacheContext(ctx);
+  const key = ["fc", args.tab, q, args.category, args.source, args.fit].join(
+    "\u0000",
   );
-  type GroupRow = {
-    category: string;
-    fit: string;
-    source_id: number | null;
-    source_type: string | null;
-    is_primary: number;
-    n: number;
-  };
-  const groups = (await db.all(
-    sql`SELECT category, fit, source_id, source_type, is_primary, COUNT(*) AS n
-        FROM (${itemsUnion({
-          blob: args.q.trim().length > 0 ? "search" : "none",
-          needWant: args.tab === "want",
-          // Only the tab pushes down: category/source/fit facets are
-          // applied per-dimension in JS below, and dedup is applied
-          // per facet there too (see the counting loop).
-          push: { tab: args.tab, category: "", source: "", fit: "", dedupe: false },
-        })}) ${where}
-        GROUP BY category, fit, source_id, source_type, is_primary`,
-  )) as GroupRow[];
+  if (!importing) {
+    const hit = await countCacheGet<FilterCounts>(ctx, key, stamp(q));
+    if (hit) return hit;
+  }
+  const groups = await getFacetGroups(ctx, q, meta, importing);
 
   const sourceIdWanted =
     args.source && args.source !== "custom" && args.source !== "system"
       ? Number(args.source)
       : null;
-  const matchSource = (g: GroupRow) =>
+  const matchSource = (g: FacetGroup) =>
     !args.source ||
     (args.source === "custom" || args.source === "system"
-      ? g.source_type === args.source
-      : g.source_id === sourceIdWanted);
-  const matchCategory = (g: GroupRow) => !args.category || g.category === args.category;
-  const matchFit = (g: GroupRow) => !args.fit || g.fit === args.fit;
+      ? g.sourceType === args.source
+      : g.sourceId === sourceIdWanted);
+  const matchCategory = (g: FacetGroup) =>
+    !args.category || g.category === args.category;
+  const matchFit = (g: FacetGroup) => !args.fit || g.fit === args.fit;
 
   const catCounts = new Map<string, number>();
   let categoryTotal = 0;
@@ -1902,7 +2382,8 @@ export async function filterCounts(
   // while 全部来源 / 已装自定义 / 系统自带 count representatives.
   const singleSource = sourceIdWanted !== null;
   for (const g of groups) {
-    const representative = g.is_primary === 1;
+    if (!inTab(args.tab, g)) continue;
+    const representative = g.primary === 1;
     if (matchSource(g) && matchFit(g) && (singleSource || representative)) {
       categoryTotal += g.n;
       if (g.category) catCounts.set(g.category, (catCounts.get(g.category) ?? 0) + g.n);
@@ -1914,16 +2395,16 @@ export async function filterCounts(
     if (matchCategory(g) && matchFit(g)) {
       if (representative) {
         sources.total += g.n;
-        if (g.source_type === "custom") sources.custom += g.n;
-        if (g.source_type === "system") sources.system += g.n;
+        if (g.sourceType === "custom") sources.custom += g.n;
+        if (g.sourceType === "system") sources.system += g.n;
       }
-      if (g.source_id !== null) byId.set(g.source_id, (byId.get(g.source_id) ?? 0) + g.n);
+      if (g.sourceId !== null) byId.set(g.sourceId, (byId.get(g.sourceId) ?? 0) + g.n);
     }
   }
   sources.byId = [...byId.entries()]
     .filter(([, n]) => n > 0)
     .map(([sourceId, count]) => ({ sourceId, count }));
-  return {
+  const result: FilterCounts = {
     categories: [...catCounts.entries()]
       .filter(([, n]) => n > 0)
       .map(([category, n]) => ({ category, label: categoryLabel(category), count: n }))
@@ -1933,6 +2414,74 @@ export async function filterCounts(
     fitTotal,
     sources,
   };
+  if (!importing) await countCachePut(ctx, key, stamp(q), result);
+  return result;
+}
+
+// Faceted tab counts for queryItems, from the same groups and cache
+// as the filter sheets: each tab's number reflects the current
+// search/category/source/fit, exactly how many rows switching to
+// that tab would show.
+async function cachedTabCounts(
+  ctx: Ctx,
+  args: Pick<ItemQuery, "q" | "category" | "source" | "fit">,
+): Promise<TabCounts> {
+  const q = args.q.trim().toLowerCase();
+  const { meta, importing, stamp } = await countCacheContext(ctx);
+  const key = ["tc", q, args.category, args.source, args.fit].join("\u0000");
+  if (!importing) {
+    const hit = await countCacheGet<TabCounts>(ctx, key, stamp(q));
+    if (hit) return hit;
+  }
+  const groups = await getFacetGroups(ctx, q, meta, importing);
+  const sourceIdWanted =
+    args.source && args.source !== "custom" && args.source !== "system"
+      ? Number(args.source)
+      : null;
+  const counts: TabCounts = { all: 0, installed: 0, uninstalled: 0, want: 0 };
+  for (const g of groups) {
+    if (args.category && g.category !== args.category) continue;
+    if (args.fit && g.fit !== args.fit) continue;
+    if (args.source === "custom" || args.source === "system") {
+      if (g.sourceType !== args.source || g.primary !== 1) continue;
+    } else if (sourceIdWanted !== null) {
+      // A single source shows its full table, duplicates included.
+      if (g.sourceId !== sourceIdWanted) continue;
+    } else if (g.primary !== 1) {
+      continue;
+    }
+    counts.all += g.n;
+    if (g.claimed === 1) counts.installed += g.n;
+    if (g.isCatalog === 1 && g.claimed === 0) counts.uninstalled += g.n;
+    if (g.want === 1) counts.want += g.n;
+  }
+  if (!importing) await countCachePut(ctx, key, stamp(q), counts);
+  return counts;
+}
+
+// Precompute the common no-search combos after a sync / inventory /
+// daily refresh lands, so the first sheet open and tab switch hit
+// the cache instead of paying the cube scan. Best-effort: a warm
+// failure must never fail the sync that triggered it.
+export async function warmCountCache(ctx: Ctx): Promise<void> {
+  try {
+    for (const fit of ["", "fit"] as const) {
+      await cachedTabCounts(ctx, { q: "", category: "", source: "", fit });
+      for (const tab of ["all", "installed", "uninstalled", "want"] as TabId[]) {
+        await filterCounts(ctx, { tab, q: "", category: "", source: "", fit });
+      }
+    }
+    // Search combos are keyed by the user's own terms; drop entries
+    // nobody has asked for in a week so the table stays small.
+    await ctx
+      .db<typeof schema>()
+      .delete(schema.countCache)
+      .where(
+        sql`${schema.countCache.createdAt} < ${Date.now() - 7 * 24 * 60 * 60_000}`,
+      );
+  } catch {
+    // Counts recompute lazily on first use.
+  }
 }
 
 // Search-box suggestions: name / fullName / category-label matches,

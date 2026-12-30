@@ -5,6 +5,7 @@ import * as schema from "./schema";
 import { SEED_INVENTORY } from "./seed";
 import {
   bumpDataVersion,
+  bumpSearchVersion,
   catalogIndexFields,
   ensureCatalogIndex,
   filterCounts,
@@ -19,6 +20,7 @@ import {
   skillFormOf,
   skillMdRefitFields,
   suggestItems,
+  warmCountCache,
 } from "./catalog-index";
 import { X_HOT_ITEMS, X_HOT_SOURCE } from "./x-hot-skills";
 
@@ -2010,6 +2012,9 @@ async function runDefaultSourcesBootstrap(
     } catch {
       // already cleared
     }
+    // Sources just landed: precompute the common filter/tab counts
+    // so the first sheet open hits the cache.
+    await warmCountCache(ctx);
   }
 }
 
@@ -2138,6 +2143,13 @@ async function probeSkillMd(
     `skills/${repoName}/SKILL.md`,
     `.claude/skills/${repoName}/SKILL.md`,
     `${repoName}/SKILL.md`,
+    // Claude plugin layout: the skill ships inside a plugin folder
+    // (lemomo-ai/lemo-opuscar keeps it at
+    // plugin/skills/lemo-opuscar/SKILL.md — none of the four above
+    // exist there, so it screened 待确认/谨慎 despite carrying one),
+    // or a marketplace monorepo folder named after the repo.
+    `plugin/skills/${repoName}/SKILL.md`,
+    `plugins/${repoName}/skills/${repoName}/SKILL.md`,
   ];
   const results = await Promise.all(
     candidates.map(async (path) => {
@@ -2757,6 +2769,10 @@ async function applyTranslations(ctx: Ctx, translated: Map<string, string>) {
     const [first, ...rest] = chunk;
     if (first) await db.batch([first, ...rest]);
   }
+  // Translations append to search_text: search-combo count cache
+  // entries stamp search_version, so they refresh on next use while
+  // no-search counts (cube-derived) stay cached.
+  if (statements.length) await bumpSearchVersion(ctx);
 }
 
 // ---------- Actions ----------
@@ -3468,6 +3484,7 @@ export const Actions = {
       } finally {
         await clearSyncProgress(ctx);
       }
+      await warmCountCache(ctx);
       ctx.invalidateQueries();
       return { ok: true, count: fetched.entries.length, kind: fetched.kind, error: null };
     },
@@ -3484,6 +3501,7 @@ export const Actions = {
     async handler(ctx, args) {
       guardOwner(ctx);
       const result = await syncSourceById(ctx, args.id);
+      await warmCountCache(ctx);
       ctx.invalidateQueries();
       return result;
     },
@@ -3523,6 +3541,7 @@ export const Actions = {
         ctx,
         removed.map((r) => r.fullName.toLowerCase()),
       );
+      await warmCountCache(ctx);
       ctx.invalidateQueries();
       return { ok: true };
     },
@@ -3565,10 +3584,12 @@ export const Actions = {
         await db.insert(schema.userMarks).values({ markKey: args.key, ...next });
       }
       // Want counts live in the pre-aggregated cache: bump its
-      // version so the next shell read recomputes. No
+      // version so the next shell read recomputes. catalog_version
+      // stays put — the facet cube overlays want counts fresh from
+      // user_marks, so a mark tap never forces a cube rescan. No
       // invalidateQueries — the panel patches optimistically and
       // refetches only the current page + shell counts.
-      await bumpDataVersion(ctx);
+      await bumpDataVersion(ctx, { catalog: false });
       return { ok: true };
     },
   }),
@@ -3633,6 +3654,7 @@ export const Actions = {
       await setMeta(ctx, "extras", JSON.stringify(args.extras));
       await setMeta(ctx, "inventory_status", "idle");
       await setMeta(ctx, "inventory_token", "");
+      await warmCountCache(ctx);
       ctx.invalidateQueries();
       return { ok: true, count: args.skills.length };
     },
@@ -3930,7 +3952,7 @@ export const Actions = {
     async handler(ctx, args) {
       // No owner guard, same rationale as fetchStarsVisible: the
       // repo comes from a stored catalog row (never the caller), the
-      // probe is four raw HEAD requests, and the outcome is cached
+      // probe is a few raw HEAD requests, and the outcome is cached
       // for 30 days — a guest opening the same detail only fills in
       // the same bounded cache the owner would.
       const db = ctx.db<typeof schema>();
@@ -4208,6 +4230,7 @@ export const Actions = {
         ctx,
         customRows.slice(0, 120).map((r) => r.folder),
       );
+      await warmCountCache(ctx);
       ctx.invalidateQueries();
       return { ok, synced };
     },

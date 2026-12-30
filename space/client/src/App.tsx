@@ -385,6 +385,8 @@ type SkillCardProps = {
   isOpen: boolean;
   copied: boolean;
   skillMdChecking: boolean;
+  skillMdCheckFailed: boolean;
+  onRetrySkillMd: (catalogId: number) => void;
   starsLabel: string;
   sourceName: string;
   catSource: Source | undefined;
@@ -408,6 +410,8 @@ const SkillCard = memo(function SkillCard({
   isOpen,
   copied,
   skillMdChecking,
+  skillMdCheckFailed,
+  onRetrySkillMd,
   starsLabel,
   sourceName,
   catSource,
@@ -571,6 +575,19 @@ const SkillCard = memo(function SkillCard({
             </p>
             {skillMdChecking && (
               <p className="mt-1">正在查仓库有没有 SKILL.md…</p>
+            )}
+            {!skillMdChecking && skillMdCheckFailed && cat && (
+              <p className="mt-1">
+                这次没查成（网络或 GitHub 限流），所以还停在待确认。{" "}
+                <button
+                  type="button"
+                  aria-label={`重新查 ${item.name} 仓库有没有 SKILL.md`}
+                  onClick={() => onRetrySkillMd(cat.id)}
+                  className="min-h-0 font-medium text-[var(--accent)] underline decoration-dotted underline-offset-2"
+                >
+                  重新查
+                </button>
+              </p>
             )}
             {!skillMdChecking && cat?.skillMdCheckedAt && (
               <p className="mt-1">
@@ -944,7 +961,13 @@ export function App() {
         limit: shown,
       }),
     placeholderData: keepPreviousData,
-    staleTime: 60_000,
+    // Session cache: revisiting a tab/filter/search combo renders
+    // instantly from cache (stale entries refetch in the background
+    // past 5 minutes, matching the shell). Every mutation that moves
+    // the list invalidates panel-items, so a long staleTime cannot
+    // strand the user on pre-change rows.
+    staleTime: 5 * 60_000,
+    gcTime: 30 * 60_000,
     retry: 12,
     retryDelay: (attempt) => Math.min(1500 + attempt * 500, 5000),
   });
@@ -977,6 +1000,35 @@ export function App() {
   const listLoadingMore =
     itemsQuery.isPlaceholderData && !itemsQuery.error && !listSwitching;
   const listLoading = itemsQuery.isPending || listSwitching;
+  // Filter-sheet counts for the current combo, prefetched while idle
+  // and on filter-button hover/press, so opening a sheet renders
+  // from cache instead of sitting on the 正在统计 skeleton. The
+  // server answers from its persistent count cache; this keeps the
+  // round trip off the tap path entirely. React Query dedupes
+  // same-key prefetches and the sheet query itself, so rapid filter
+  // switching never queues duplicate count requests.
+  const prefetchFilterCounts = useCallback(() => {
+    void queryClient.prefetchQuery({
+      queryKey: [
+        "filter-counts",
+        tab,
+        deferredSearch.trim(),
+        category,
+        sourceFilter,
+        fitFilter,
+      ],
+      queryFn: () =>
+        api.getFilterCounts({
+          tab,
+          q: deferredSearch.trim(),
+          category,
+          source: sourceFilter,
+          fit: fitFilter,
+        }),
+      staleTime: 5 * 60_000,
+      gcTime: 30 * 60_000,
+    });
+  }, [queryClient, tab, deferredSearch, category, sourceFilter, fitFilter]);
   // Warm the other tabs' first pages while idle, so switching tabs
   // renders from cache instead of waiting on the server round trip
   // (the list query over a 70k catalog is the slow part). Filters
@@ -1010,22 +1062,39 @@ export function App() {
               offset: 0,
               limit: PAGE,
             }),
-          staleTime: 60_000,
+          staleTime: 5 * 60_000,
+          gcTime: 30 * 60_000,
         });
       }
+      // Same idle beat warms the filter-sheet counts for the combo
+      // on screen (all three sheets share one counts payload).
+      prefetchFilterCounts();
     }, 600);
     return () => clearTimeout(timer);
-  }, [tab, deferredSearch, category, sourceFilter, fitFilter, sort, queryClient]);
+  }, [
+    tab,
+    deferredSearch,
+    category,
+    sourceFilter,
+    fitFilter,
+    sort,
+    queryClient,
+    prefetchFilterCounts,
+  ]);
   const suggestQuery = useQuery({
     queryKey: ["panel-suggest", deferredSearch.trim()],
     queryFn: () => api.suggestItems({ q: deferredSearch.trim() }),
     enabled: deferredSearch.trim().length > 0,
-    staleTime: 60_000,
+    staleTime: 5 * 60_000,
+    gcTime: 30 * 60_000,
   });
   // Filter-sheet counts are faceted server-side: each option's number
   // reflects the current tab/search/other filters, zero options are
-  // omitted. Fetched only while a sheet is open, keyed by the exact
-  // filter combo so a sheet never shows another combo's numbers.
+  // omitted. Keyed by the exact filter combo so a sheet never shows
+  // another combo's numbers; prefetched while idle and on button
+  // hover/press (above), so the sheet normally opens on cached
+  // numbers with no skeleton. Sort and paging are not in the key —
+  // they don't move counts, so they never refetch them.
   const filterCountsQuery = useQuery({
     queryKey: [
       "filter-counts",
@@ -1044,7 +1113,8 @@ export function App() {
         fit: fitFilter,
       }),
     enabled: sheet === "category" || sheet === "source" || sheet === "fit",
-    staleTime: 30_000,
+    staleTime: 5 * 60_000,
+    gcTime: 30 * 60_000,
   });
 
   // Patch cached data in place for high-frequency updates （想装/备注、
@@ -1408,11 +1478,21 @@ export function App() {
   // refetch, so the card being read doesn't vanish from under a
   // fit filter or jump in the sort order.
   const [checkingSkillMdId, setCheckingSkillMdId] = useState<number | null>(null);
+  // A failed probe (network / raw rate limit) used to be swallowed:
+  // the card stayed 待确认 with no explanation and the attempted set
+  // blocked any retry for the whole session. Surface it in the
+  // detail with a 重新查 button instead.
+  const [failedSkillMdId, setFailedSkillMdId] = useState<number | null>(null);
   const attemptedSkillMdRef = useRef<Set<number>>(new Set());
   const checkSkillMd = useMutation({
     mutationFn: (catalogId: number) => api.checkSkillMd({ catalogId }),
     onSuccess: (r) => {
-      if (r.status === "error") return;
+      if (r.status === "error") {
+        attemptedSkillMdRef.current.delete(r.catalogId);
+        setFailedSkillMdId(r.catalogId);
+        return;
+      }
+      setFailedSkillMdId((cur) => (cur === r.catalogId ? null : cur));
       patchItems((d) => ({
         ...d,
         items: d.items.map((item) =>
@@ -1436,7 +1516,10 @@ export function App() {
         queryClient.invalidateQueries({ queryKey: ["filter-counts"] });
       }
     },
-    onError: () => {},
+    onError: (_error, catalogId) => {
+      attemptedSkillMdRef.current.delete(catalogId);
+      setFailedSkillMdId(catalogId);
+    },
     onSettled: () => setCheckingSkillMdId(null),
   });
 
@@ -1742,7 +1825,8 @@ export function App() {
   // repo whose form is unconfirmed (or whose check is 30+ days old).
   // Subdirectory entries carry one by construction; installed skills
   // already screen 适合. One attempt per entry per panel session —
-  // a failed probe retries on the next visit, not in a loop.
+  // a failed probe surfaces in the detail with a 重新查 button (and
+  // re-expanding retries), never a silent loop.
   const { mutate: checkSkillMdMutate } = checkSkillMd;
   useEffect(() => {
     if (!expanded) return;
@@ -1870,6 +1954,15 @@ export function App() {
     setExpanded((cur) => (cur === key ? null : key));
   }, []);
   const onOpenDetail = useCallback((key: string) => setExpanded(key), []);
+  const onRetrySkillMd = useCallback(
+    (catalogId: number) => {
+      attemptedSkillMdRef.current.add(catalogId);
+      setFailedSkillMdId(null);
+      setCheckingSkillMdId(catalogId);
+      checkSkillMdMutate(catalogId);
+    },
+    [checkSkillMdMutate],
+  );
   const onToggleWant = useCallback(
     (item: Item, want: boolean) => {
       const delta = want ? -1 : 1;
@@ -2648,6 +2741,8 @@ export function App() {
               type="button"
               aria-haspopup="dialog"
               aria-label={`分类筛选，当前${category ? selectedCatLabel : "全部分类"}`}
+              onPointerDown={prefetchFilterCounts}
+              onMouseEnter={prefetchFilterCounts}
               onClick={() => {
                 setSheetSearch("");
                 setSheet("category");
@@ -2667,6 +2762,8 @@ export function App() {
               type="button"
               aria-haspopup="dialog"
               aria-label={`来源筛选，当前${sourceFilterLabel}`}
+              onPointerDown={prefetchFilterCounts}
+              onMouseEnter={prefetchFilterCounts}
               onClick={() => setSheet("source")}
               className={`flex h-11 w-full min-w-0 items-center justify-between gap-1 rounded-xl border px-2 text-[13px] lg:h-full lg:px-3 ${
                 sourceFilter
@@ -2683,6 +2780,8 @@ export function App() {
               type="button"
               aria-haspopup="dialog"
               aria-label={`Muse 适配筛选，当前${fitFilter ? FIT_LABEL[fitFilter] : "全部适配"}`}
+              onPointerDown={prefetchFilterCounts}
+              onMouseEnter={prefetchFilterCounts}
               onClick={() => setSheet("fit")}
               className={`flex h-11 w-full min-w-0 items-center justify-between gap-1 rounded-xl border px-2 text-[13px] lg:h-full lg:px-3 ${
                 fitFilter
@@ -2850,6 +2949,8 @@ export function App() {
                 isOpen={expanded === item.key}
                 copied={copiedKey === item.key}
                 skillMdChecking={!!cat && checkingSkillMdId === cat.id}
+                skillMdCheckFailed={!!cat && failedSkillMdId === cat.id}
+                onRetrySkillMd={onRetrySkillMd}
                 starsLabel={starsLabel}
                 sourceName={catSource?.name ?? ""}
                 catSource={catSource}

@@ -87,7 +87,7 @@ The eleven default sources: the local X热门Skill list (80 entries; references/
 
 - **agent-skills-hub only includes the official public index (≥5 stars, ~61,800 entries)**, with stars/category/safety ratings/Chinese search terms; its full catalog (~267,000 entries) lives in the site's database, and its NOTICE states it is not licensed for redistribution, so this project does not scrape the full catalog. The source is labeled "公开索引 · ≥5星" (public index · ≥5 stars).
 - **Background ingestion shows progress**: on first entry, only the three auto sources fetch in parallel, store serially, and go live as each finishes while the panel is already usable; the top shows ingestion progress, failures, and the sources currently being processed (fetching/storing, ingested/total), and source management shows each source's state (not-yet-ingested default sources are marked as awaiting manual Sync). Adding/removing/syncing sources is disabled during this bootstrap to avoid write conflicts; the panel uses a read-only fast path (cached counts + live totals) so it is not blocked, and load failures retry automatically with a hint that ingestion may be in progress. Adding/syncing a source is likewise chunked with progress.
-- **Filter counts follow your current selections**: every option count in the category/source/fit drawers is recomputed against the current tab, search term, and the other two selected filters — the number shown is exactly what you get when you tap it; options with 0 entries are hidden, and the category total only counts categories that still have entries after filtering. The four tab counts (All / Installed / Not installed / Want to install) likewise follow the current search/category/source/fit filters, and the current tab's number matches the filtered total below.
+- **Filter counts follow your current selections**: every option count in the category/source/fit drawers is recomputed against the current tab, search term, and the other two selected filters — the number shown is exactly what you get when you tap it; options with 0 entries are hidden, and the category total only counts categories that still have entries after filtering. The four tab counts (All / Installed / Not installed / Want to install) likewise follow the current search/category/source/fit filters, and the current tab's number matches the filtered total below. Counts are pre-aggregated and cached (count_cache), so filter drawers open instantly instead of recomputing.
 - **Switching shows a loading state**: switching tabs/filters/search first shows skeleton cards, then swaps in the new list; "Show more" keeps the loaded cards and grows skeleton cards at the bottom, so a tap never looks ignored.
 
 ## Installed-skill stars and source backfill
@@ -154,7 +154,7 @@ muse-skill-market/
 ├── space/                      # Original production source: on install the model copies it byte for byte and builds the Space (first build takes time)
 │   ├── client/                 # React frontend (App.tsx / theme.css)
 │   ├── server/src/             # Space server actions (23) + empty seed seed.ts
-│   ├── drizzle/                # Database migrations 0001-0013
+│   ├── drizzle/                # Database migrations 0001-0015
 │   ├── CHECKSUMS.sha256        # Byte-for-byte checksum manifest
 │   └── README.md               # Import notes
 ├── scripts/

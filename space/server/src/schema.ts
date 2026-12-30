@@ -130,3 +130,21 @@ export const panelMeta = sqliteTable("panel_meta", {
   metaKey: text("meta_key").primaryKey(),
   value: text("value").notNull(),
 });
+
+// Persistent cache for faceted filter counts and faceted tab counts,
+// keyed by the exact filter combo (tab/q/category/source/fit). A row
+// is only served while its version stamp matches the current
+// data_version (plus search_version for search combos, which move
+// when a page translation appends to search_text), so a source sync,
+// inventory rescan, fit refit or mark change invalidates every entry
+// without deleting anything. Common combos are warmed after sync /
+// inventory / daily refresh; the rest fill in on first use (the
+// client also prefetches the current combo while idle), so opening a
+// filter sheet is a primary-key lookup instead of a grouped scan
+// over the whole ~71k-row catalog.
+export const countCache = sqliteTable("count_cache", {
+  cacheKey: text("cache_key").primaryKey(),
+  version: text("version").notNull(),
+  payload: text("payload").notNull(),
+  createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull(),
+});
